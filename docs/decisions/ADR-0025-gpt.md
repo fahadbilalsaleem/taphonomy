@@ -212,3 +212,58 @@ and run through the binary.
 A mismatch between a type GUID and the filesystem found; GPT disks with
 4096-byte logical blocks; reading the part of a partition that lies
 inside a truncated image.
+
+---
+
+## Appendix A: acceptance (2026-11-28)
+
+The decision was implemented by `4c3e6d8`, on top of `8d57241`, which
+adds `ADR-0022` Appendix H. Section 6's items were checked on 2026-11-28
+by the planning session, under the decision-making the author delegated
+on 2026-11-13, with the release build of `4c3e6d8`, and item 1 was run
+again on 2026-12-01 with the same build and gave the same figures. With
+this appendix the decision is accepted.
+
+**Section 3 reproduced.** `scripts/experiments/gpt-damage-cases.py` builds
+its own card and 26 damaged copies (section 3's 25 and a protective
+record whose BootIndicator is `0x01`), identical on two runs, and
+`scripts/experiments/gpt-damage-tools.py` gives, case by case, the same
+partitions, exit statuses and warnings as the measurement section 3
+describes; the 26th case reads as the healthy card for every tool.
+
+**Item 1: NIST's nine GPT images** (`scripts/experiments/gpt-acceptance.sh`,
+the steps of `m15-acceptance.sh` on the images that one skips): 51
+deleted sets decided, 49 as EXP-0011's scripts decide under `moec`; the
+other two are `/.Trashes/._501` on dfr-02 and dfr-05, which section 15
+of `ADR-0022` predicted wrong and its Appendix H now refuses. 26 files
+recovered, each equal to the clusters the scanner lists and right by
+NIST's tags or, for macOS's own files, their format; none wrong.
+
+**Item 2: Nordvik and Axelsson's eleven GPT images.** Each is read
+through its primary header, its basic-data partition analysed, exit
+status 0 (item 5's table). Two of them report their protective record's
+size as other than the image's; the images are longer than the disks
+their tables describe. `scripts/experiments/appledouble-recovered.py`,
+over the `--recover --output` reports of these eleven images and item
+3's three cards, counts 13 files recovered and none named `._`.
+
+**Item 3: the third set's three GPT cards.** All eight deleted photos
+are recovered, on both partitions of the card that holds two, and the
+sha256 each report prints for a recovered file equals `sha256sum` of
+the photo the card's build wrote. The cards are built outside this
+repository, by the third set's script, so this item cannot be run from
+the repository alone.
+
+**Item 4: the damaged cases.** Each of the 25 gives the header, anomalies
+and partitions these decisions set, checked case by case by the worker
+that wrote the code and re-run after review.
+
+**Item 5: `scripts/experiments/report-diff.sh`** against the build of
+`8d57241`, over the 106-image set: 24 images differ, exactly those with
+a protective MBR (NIST's nine, Nordvik and Axelsson's eleven, the third
+set's three cards and the `gpt-protective` fixture); 23 of them go from
+exit status 3 to 0, and the fixture, whose partition holds no
+filesystem, stays at 3. The other 82 are identical.
+
+**Not measured:** a GPT disk with 4096-byte logical blocks other than
+the one test makes; a real device.

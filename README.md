@@ -167,9 +167,10 @@ Taphonomy is early, and deliberately narrow.
   partition, as util-linux's libblkid decides; a sector 0 that is neither
   a table nor a boot record, or is both, is not analysed. A GPT with
   4096-byte logical blocks, or with no valid header, is not analysed.
-  The decisions the binary makes on NIST's nine GPT exFAT images have not
-  yet been compared with EXP-0011's (`ADR-0025` section 6), among them the
-  two on which ADR-0022 section 15 expects a wrong recovery.
+  On NIST's nine GPT exFAT images the binary decides 49 of 51 deleted
+  sets as EXP-0011's scripts do; the other two, `/.Trashes/._501` on
+  dfr-02 and dfr-05, are refused (`ADR-0022` Appendix H), and each of
+  the 26 files recovered is right (`ADR-0025` Appendix A).
 * A FAT32 recovery assumes a file's clusters were contiguous. Deletion
   erases the cluster chain, so for a fragmented file whose clusters have
   since been freed, the run its entry implies can hold content that is

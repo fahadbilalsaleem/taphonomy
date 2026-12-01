@@ -2,13 +2,13 @@
 
 > **Status notice:** This document describes an intended architecture. A
 > section becomes binding only when corresponding code and tests exist.
-> Section 47 records which sections that is true of, as of 2026-11-19.
+> Section 47 records which sections that is true of, as of 2026-12-01.
 
 **Project:** Taphonomy
 **Document:** Architecture Specification
-**Version:** 0.2.1
+**Version:** 0.3.0
 **Status:** Partly implemented; see section 47
-**Last Updated:** 2026-11-26
+**Last Updated:** 2026-12-01
 
 ---
 
@@ -1154,7 +1154,7 @@ No component described here should be interpreted as implemented unless correspo
 # 47. Implementation Map
 
 Which sections of this document now have corresponding code, as of
-2026-11-19. Where a section is marked built, it is binding; where it is not,
+2026-12-01. Where a section is marked built, it is binding; where it is not,
 it remains intent. `ADR-0011` Decision A defines the distinction.
 
 **Built.**
@@ -1173,7 +1173,7 @@ it remains intent. `ADR-0011` Decision A defines the distinction.
 | 24 State Management | No global mutable state |
 | 28 Local-First | One dependency, `sha2`; nothing reaches a network |
 | 36 Candidate vs Verified Artifact | `src/confidence.rs`: `RECONSTRUCTED` for FAT32, `UNVERIFIED` for exFAT (`ADR-0003`, `ADR-0014`, `ADR-0022`) |
-| 38, 39, 40 Testing, Fixtures, Laboratory | Unit tests, fourteen integration harnesses, generated fixtures, `docs/development/EXPERIMENTS.md` |
+| 38, 39, 40 Testing, Fixtures, Laboratory | Unit tests, seventeen integration harnesses, generated fixtures, `docs/development/EXPERIMENTS.md` |
 
 **In part.**
 

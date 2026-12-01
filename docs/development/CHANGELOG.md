@@ -7,6 +7,10 @@ history.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.3.0 - 2026-12-01
+
 ### Added
 
 - GPT disks are read (`ADR-0025`). A protective MBR no longer ends the
