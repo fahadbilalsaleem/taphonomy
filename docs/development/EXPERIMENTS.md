@@ -3468,3 +3468,152 @@ They call `exp-0012-canaries.py`, `exp-0012-seed.py`,
 files named above. Every figure above is printed by one of these over
 the trials of record. A new run gives new trials, and its figures will
 differ by chance.
+
+---
+
+## EXP-0013: Deleted FAT32 runs that share clusters
+
+**Date:** 2026-12-01 (cards built and scored) to 2026-12-02 (recorded)
+**Milestone:** after release 0.3.0 (`641e272`); informs ADR-0026
+**Related:** `ADR-0010` Decision C; `ADR-0017` section 7; `ADR-0022`
+section 5 and the OffsetValid requirement; EXP-0004; EXP-0008
+
+---
+
+### Question
+
+1. How often does today's binary recover a wrong deleted FAT32 file
+   because another deleted entry's implied run shares its clusters?
+2. Which rule removes those wrong files at the least cost in right
+   files: refusing every run another run shares (P), or ordering the
+   claimants by their directory creation times (T)?
+3. Does the answer depend on whether the writer reuses the lowest free
+   cluster or continues after its last allocation?
+
+### Why it matters
+
+`ADR-0017` section 7 left claims across runs open. The third set of
+scenarios measured four cards on which the binary, like The Sleuth Kit,
+recovered 4 right and 10 wrong files, and `fat32-fragmented-deleted.img`
+recovers 3 of 5 wrong. No rule could be adopted from four cards built to
+break one; this experiment builds cards whose every block names its own
+file, so every recovered file is judged and none is left unjudged.
+
+### Hypothesis
+
+Written in the planning session's notes before the cards were scored
+(1 and 2 on 2026-12-01 before the cards existed; 3 before the second
+allocator was built):
+
+1. Today's binary recovers wrong files wherever deleted runs share
+   clusters, and nowhere else on these cards.
+2. P removes most of them; T removes them only where the clock follows
+   the write order.
+3. A writer that continues after its last allocation produces fewer
+   shared runs.
+
+### Input
+
+Cards written by FatFs R0.16 (`ff16.zip`, sha256
+`99f7dc1f7e095356e4a9e3dbe29959090d8b948afe2bbc5441e52fdf4b85449e`, the
+archive `scripts/experiments/exp-0011-made-images.sh` checks), through a
+host program whose every timestamp the script sets:
+`scripts/experiments/exp-0013-host.c`, `exp-0013-cards.py`,
+`exp-0013-score.py`. Every 512-byte block of a file holds `TAG <card>
+<file> <block>`, padded. Ten scenarios after NIST's DFR test-image
+layout (one contiguous deleted file; two fragments around a live file;
+two around a deleted file; five fragments; several fragmented; one file
+written over another from its first cluster; from its middle; several
+written over; 200 small files none overwritten; and with 30 written over
+them), each on FAT32 (64 MiB at 512-byte clusters, 288 MiB at 4 KiB:
+FatFs refuses FAT32 at 4 KiB on 64 MiB, under 65,525 clusters) and
+exFAT (64 MiB, both sizes), under four clocks (60 s per write; set back
+one day half-way; frozen; zero), with two allocators (`first`: FatFs's
+hint reset after each deletion, so the lowest free cluster is reused;
+`next`: FatFs's default, continuing after the last allocation): 320
+cards. Two builds give the same `cards.sha256`,
+`7f44bd7465d290b746d85b108c64a0cb5bc753672a673ea4539e9c0e68e7af9c`.
+
+### Method
+
+`exp-0013-score.py` runs the binary with `--recover --output` on each
+card, maps every deleted entry the report lists to the truth row the
+generator wrote (directory, first cluster, size; for exFAT also the
+name), and judges each written file `right` only if its bytes are that
+file's tagged blocks exactly, regenerated from the truth, never read from
+the card. It then applies P and T to the same entries: P refuses a
+recovered entry whose run shares a cluster with another listed entry's
+run; T refuses it when such an entry has a creation time at or after its
+own. Each is applied two ways, against every listed run (`-all`) and
+against recovered runs only (`-rec`). Shown able to fail: a flipped byte
+makes a row `wrong`; swapped truth names change the totals; a deleted
+truth row gives an `extra` failure line.
+
+### Expected result
+
+Fixed in the brief before the run: D01 and D09 all right; D02 (FAT32) A
+refused, its run reaching a live file; D02d A wrong; D07 A right and B
+wrong, as the third set's case a.
+
+### Actual result
+
+Binary `641e272`. Every expectation met; no failure line; no file
+missed.
+
+Today, every card: 4560 right, 304 wrong, 960 refused. Every wrong file
+is on FAT32. By allocator: `first` 1928 / 272 / 712; `next` 2632 / 32 /
+248.
+
+FAT32, both allocators (lost: a right file the rule refuses; caught: a
+wrong file it refuses):
+
+| rule | right | wrong | refused | lost | caught |
+| --- | --- | --- | --- | --- | --- |
+| today | 2420 | 304 | 188 | – | – |
+| P-all | 2260 | 48 | 604 | 160 | 256 |
+| P-rec | 2268 | 108 | 536 | 152 | 196 |
+| T-all | 2304 | 104 | 504 | 116 | 200 |
+| T-rec | 2310 | 149 | 453 | 110 | 155 |
+
+By clock, FAT32, `first` allocator, for the rules taken as `-all`:
+
+| clock | P right / wrong | T right / wrong |
+| --- | --- | --- |
+| 60 s per write | 215 / 12 | 253 / 14 |
+| set back | 215 / 12 | 217 / 62 |
+| frozen | 215 / 12 | 215 / 12 |
+| zero | 215 / 12 | 215 / 12 |
+
+With the `next` allocator P-all keeps 1400 right and 0 wrong (8 lost),
+T-all 1404 and 4.
+
+Every one of the 48 wrong files P-all keeps is in the scenario of 30
+files written over 200 (`first` allocator). That they are fragments
+landing on clusters no listed entry's run reaches is inferred from no
+rule catching them; it was not checked file by file.
+
+exFAT gives the same result under every clock: FatFs writes `00h` in
+every UTC-offset byte (bytes 22 to 24 of a File entry read as 0), and
+`ADR-0022` requires OffsetValid, so condition 2 reports "claims not
+ordered" whatever the times. These cards cannot test exFAT's time order.
+
+### Conclusion
+
+1. Every wrong file on these cards is a deleted FAT32 file; 256 of the
+   304 share clusters with another listed entry's run.
+2. P-all keeps the fewest wrong files under every clock and allocator.
+   T is better only where the clock moves forward with every write; set
+   back once, it keeps five times P's wrong files.
+3. Reuse of the lowest free cluster makes nearly all of the shared runs;
+   a writer that continues leaves 32 wrong files, which P-all removes.
+
+### Limits
+
+One writer (FatFs), and its allocator in two settings; how a camera or
+an operating system allocates was not measured. No card was read by a
+second implementation. FAT32 creation times were checked on disk only
+on two cards.
+
+### Next action
+
+ADR-0026 adopts P-all for FAT32.
