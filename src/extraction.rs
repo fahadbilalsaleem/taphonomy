@@ -639,4 +639,27 @@ pub(crate) mod tests {
         assert_eq!(writer.abort(), None);
         assert!(!path.exists(), "the partial file survived");
     }
+
+    /// `ADR-0016` Decision F and section 11 condition 7. Two entries at the
+    /// same slot of different directories that name the same first cluster
+    /// get different paths, because the entry's own cluster is in the name.
+    /// Before `ADR-0026` the fixture `fat32-slot-collision.img` showed this
+    /// by recovering both; it now refuses both, so it is shown here.
+    #[test]
+    fn entries_at_one_slot_of_different_directories_have_different_paths() {
+        let directory = Path::new("out");
+        let at = |cluster| Destination {
+            directory,
+            partition: 1,
+            cluster,
+            slot: 2,
+        };
+
+        let three = at(3).path(5);
+        let four = at(4).path(5);
+
+        assert_eq!(three, directory.join("p1-c3-s2-first-5.bin"));
+        assert_eq!(four, directory.join("p1-c4-s2-first-5.bin"));
+        assert_ne!(three, four);
+    }
 }

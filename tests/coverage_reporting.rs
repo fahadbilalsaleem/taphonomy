@@ -264,6 +264,11 @@ fn the_confidence_level_appears_once_and_only_where_artifacts_are_counted() {
 /// reach, so its coverage is complete, and saying so is correct. A status
 /// word implying the recoveries are right is what `ADR-0014` Appendix B.6
 /// rejected `SUCCESS` for.
+///
+/// Changed by `ADR-0026`: three of the five entries (slots 2, 3 and 4) name
+/// runs that share a cluster, so they are refused, and two artifacts
+/// remain, one of them still not the entry's own file. Coverage is
+/// unchanged: a refused entry was examined.
 #[test]
 fn complete_coverage_does_not_claim_the_recoveries_are_right() {
     let output = run(&[&fixture("fat32-fragmented-deleted.img"), "--recover"]);
@@ -275,7 +280,7 @@ fn complete_coverage_does_not_claim_the_recoveries_are_right() {
         summary.contains("coverage     complete"),
         "reported: {summary}"
     );
-    assert!(summary.contains("artifacts    5 RECONSTRUCTED"));
+    assert!(summary.contains("artifacts    2 RECONSTRUCTED"));
 
     // The caveat that this run cannot be read as a finding is still
     // attached: `ADR-0003` section 4.2 and `ADR-0010` Decision C.

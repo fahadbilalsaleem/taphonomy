@@ -605,6 +605,55 @@ impl Sink for StdoutSink<'_> {
                 );
                 say!(self.out, "        {:<9} {detail}", entry_position(entry));
             }
+            Event::SharedRun {
+                listing,
+                part,
+                entry,
+                run,
+                shared_cluster,
+                rival,
+            } => {
+                self.head_content(listing, part);
+                let detail = format!(
+                    "run {}-{}, {} bytes, REFUSED: cluster {shared_cluster} is also claimed by c{} s{}",
+                    run.first_cluster,
+                    run.last_cluster(),
+                    run.file_size,
+                    rival.cluster,
+                    rival.slot
+                );
+                say!(self.out, "        {:<9} {detail}", entry_position(entry));
+            }
+            Event::ClaimsBoundReached {
+                listing,
+                part,
+                entry,
+                run,
+            } => {
+                self.head_content(listing, part);
+                let detail = format!(
+                    "run {}-{}, {} bytes, REFUSED: not decided, the claims bound was reached",
+                    run.first_cluster,
+                    run.last_cluster(),
+                    run.file_size
+                );
+                say!(self.out, "        {:<9} {detail}", entry_position(entry));
+            }
+            Event::RunNotCollected {
+                listing,
+                part,
+                entry,
+                run,
+            } => {
+                self.head_content(listing, part);
+                let detail = format!(
+                    "run {}-{}, {} bytes, REFUSED: not decided, the run was not collected in the first walk",
+                    run.first_cluster,
+                    run.last_cluster(),
+                    run.file_size
+                );
+                say!(self.out, "        {:<9} {detail}", entry_position(entry));
+            }
             Event::Recoverable {
                 listing,
                 part,
@@ -1280,6 +1329,7 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     print_gap(out, "filesystems not analysed", counts.unsupported());
     print_gap(out, "boot sectors rejected", counts.boot_rejected());
     print_gap(out, "root directories not read", counts.root_unread());
+    print_gap(out, "free runs not decided", counts.not_decided());
     print_gap(
         out,
         "entries not assessed",
