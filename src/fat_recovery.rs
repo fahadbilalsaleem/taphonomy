@@ -49,6 +49,7 @@ use crate::error::Error;
 use crate::evidence::EvidenceReader;
 use crate::extraction::{ArtifactWriter, Leftover};
 use crate::fat::FIRST_DATA_CLUSTER;
+use crate::fat_claims::{Claims, Rival};
 use crate::fat_directory::{
     DeletedKind, DirectoryError, Entry, EntryKind, cluster_offset, read_fat_entry,
 };
@@ -276,6 +277,23 @@ fn eligibility(entry: &Entry, listing: Listing, boot: &Fat32BootSector) -> Optio
     }))
 }
 
+/// The run an entry implies, whatever the FAT says of it.
+///
+/// `None` where the entry is not asked about or implies no run, for the
+/// reasons [`eligibility`] gives. ADR-0026 Decision A: the claims of every
+/// run are collected with this, so a run is computed in one place, and a run
+/// the FAT shows broken is collected as well as one it shows free.
+pub(crate) fn implied_run(
+    entry: &Entry,
+    listing: Listing,
+    boot: &Fat32BootSector,
+) -> Option<ClusterRun> {
+    match eligibility(entry, listing, boot) {
+        Some(Eligibility::Run(run)) => Some(run),
+        Some(Eligibility::Refused(_)) | None => None,
+    }
+}
+
 /// A run every cluster of which the active FAT reports as unallocated.
 ///
 /// Constructible only by [`assess`], and only after every cluster in the run
@@ -323,7 +341,58 @@ pub enum Assessment {
         first_allocated: u32,
     },
 
-    /// Every cluster in the implied run reads as unallocated.
+    /// Every cluster in the implied run reads as unallocated, and another
+    /// deleted entry's run shares a cluster with it.
+    ///
+    /// ADR-0026. Two entries cannot both be right about a cluster, and
+    /// directory metadata does not say which. Both are refused, and each is
+    /// told of the other. Only [`assess_claimed`] returns it, and only for a
+    /// run that reads free: a run the FAT shows broken is [`RunBroken`]
+    /// whatever else claims it.
+    ///
+    /// [`RunBroken`]: Assessment::RunBroken
+    SharedRun {
+        /// The run the entry implies.
+        run: ClusterRun,
+        /// The lowest cluster of the run that another run also holds.
+        shared_cluster: u32,
+        /// The entry holding it; of several, the lowest by `(cluster, slot)`.
+        rival: Rival,
+    },
+
+    /// Every cluster in the implied run reads as unallocated, and whether
+    /// another run shares one could not be decided: the volume held more
+    /// claims than `fat_claims::MAX_CLAIMS`, so the claims are incomplete.
+    ///
+    /// ADR-0026. Recovering without the check would be unsafe; refusing is
+    /// not. Returned by [`assess_claimed`] for every run that reads free,
+    /// where `claims` says its bound was reached.
+    ClaimsBoundReached {
+        /// The run the entry implies.
+        run: ClusterRun,
+    },
+
+    /// Every cluster in the implied run reads as unallocated, and the first
+    /// walk of the volume did not collect this entry's run, so whether
+    /// another run shares a cluster with it is not known.
+    ///
+    /// ADR-0026. A separate variant from [`ClaimsBoundReached`] because the
+    /// reason differs and a report must not state one that did not happen:
+    /// here the bound was not reached, and the claims are otherwise
+    /// complete. It means the two walks disagreed; refusing is safe where
+    /// deciding would not be, since a run no other claim overlaps looks
+    /// unshared only because it was left out. Returned by
+    /// [`assess_claimed`] where `claims` tracks its owners and this entry's
+    /// is not among them.
+    ///
+    /// [`ClaimsBoundReached`]: Assessment::ClaimsBoundReached
+    RunNotCollected {
+        /// The run the entry implies.
+        run: ClusterRun,
+    },
+
+    /// Every cluster in the implied run reads as unallocated, and no other
+    /// run shares one.
     Recoverable(UnallocatedRun),
 }
 
@@ -437,6 +506,28 @@ pub fn assess_listed<R: EvidenceReader>(
     extent: VolumeExtent,
     reader: &mut R,
 ) -> Result<Option<Assessment>, RecoveryError> {
+    assess_claimed(entry, listing, boot, extent, reader, &Claims::default())
+}
+
+/// [`assess_listed`], with every other entry's claim known.
+///
+/// ADR-0026. A run that reads free is refused where `claims` holds another
+/// run sharing a cluster with it. `claims` should hold this entry's own run,
+/// as the entry implies it, under the entry's own `(cluster, slot)`: an
+/// entry never conflicts with itself. Where claims that track their owners
+/// do not, the run is refused undecided ([`Assessment::RunNotCollected`]),
+/// and where they reached their bound it is
+/// ([`Assessment::ClaimsBoundReached`]). Claims that do not track owners
+/// ([`Claims::default`]) decide nothing by claims. Nothing here reads a
+/// timestamp.
+pub fn assess_claimed<R: EvidenceReader>(
+    entry: &Entry,
+    listing: Listing,
+    boot: &Fat32BootSector,
+    extent: VolumeExtent,
+    reader: &mut R,
+    claims: &Claims,
+) -> Result<Option<Assessment>, RecoveryError> {
     let run = match eligibility(entry, listing, boot) {
         None => return Ok(None),
         Some(Eligibility::Refused(reason)) => return Ok(Some(Assessment::Ineligible(reason))),
@@ -456,6 +547,25 @@ pub fn assess_listed<R: EvidenceReader>(
                 first_allocated: cluster,
             }));
         }
+    }
+
+    if claims.is_bound_reached() {
+        return Ok(Some(Assessment::ClaimsBoundReached { run }));
+    }
+
+    let owner = Rival {
+        cluster: entry.cluster,
+        slot: entry.slot,
+    };
+    if claims.is_missing(owner) {
+        return Ok(Some(Assessment::RunNotCollected { run }));
+    }
+    if let Some(shared) = claims.shared(run.first_cluster, run.last_cluster(), owner) {
+        return Ok(Some(Assessment::SharedRun {
+            run,
+            shared_cluster: shared.cluster,
+            rival: shared.rival,
+        }));
     }
 
     Ok(Some(Assessment::Recoverable(UnallocatedRun(run))))
@@ -915,6 +1025,84 @@ mod tests {
             }
             other => panic!("expected Recoverable, got {other:?}"),
         }
+    }
+
+    /// `ADR-0026`. What `assess_claimed` decides for the entry at cluster 2,
+    /// slot 0, whose free run is 4 to 5, given `claims`.
+    fn assessed_with(claims: &Claims, image: &mut MemoryImage) -> Assessment {
+        assess_claimed(
+            &deleted_file(4, 513),
+            Listing::Walked,
+            &boot(),
+            extent(),
+            image,
+            claims,
+        )
+        .expect("no read in these fixtures runs past the end")
+        .expect("the entry is a deleted file")
+    }
+
+    fn claim(first: u32, last: u32, slot: usize) -> crate::fat_claims::Claim {
+        crate::fat_claims::Claim {
+            first,
+            last,
+            owner: Rival { cluster: 2, slot },
+        }
+    }
+
+    /// A free run whose owner the claims do not hold was not collected, and
+    /// is refused undecided, though the one claim they do hold shares its
+    /// clusters and no stretch is covered twice: left out, it would pass.
+    #[test]
+    fn a_free_run_the_claims_left_out_is_refused_undecided() {
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        let claims = Claims::new(vec![claim(5, 6, 1)]);
+
+        match assessed_with(&claims, &mut image) {
+            Assessment::RunNotCollected { run } => assert_eq!(run.first_cluster, 4),
+            other => panic!("expected RunNotCollected, got {other:?}"),
+        }
+    }
+
+    /// The same run, collected: it shares cluster 5 and is refused for it.
+    #[test]
+    fn a_free_run_the_claims_hold_is_decided_by_them() {
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        let claims = Claims::new(vec![claim(4, 5, 0), claim(5, 6, 1)]);
+
+        match assessed_with(&claims, &mut image) {
+            Assessment::SharedRun {
+                shared_cluster,
+                rival,
+                ..
+            } => assert_eq!((shared_cluster, rival.slot), (5, 1)),
+            other => panic!("expected SharedRun, got {other:?}"),
+        }
+
+        let alone = Claims::new(vec![claim(4, 5, 0)]);
+        assert!(matches!(
+            assessed_with(&alone, &mut image),
+            Assessment::Recoverable(_)
+        ));
+    }
+
+    /// Claims that track no owners decide nothing by claims: `assess_listed`
+    /// is as it was. A run the FAT shows broken is refused for that whatever
+    /// the claims hold.
+    #[test]
+    fn claims_without_owners_and_a_broken_run_are_unaffected() {
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        assert!(matches!(
+            assessed_with(&Claims::default(), &mut image),
+            Assessment::Recoverable(_)
+        ));
+
+        write_fat(&mut image, FAT0_BASE, 5, 0x0FFF_FFFF);
+        let claims = Claims::new(vec![claim(5, 6, 1)]);
+        assert!(matches!(
+            assessed_with(&claims, &mut image),
+            Assessment::RunBroken { .. }
+        ));
     }
 
     #[test]

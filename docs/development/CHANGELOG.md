@@ -7,7 +7,31 @@ history.
 
 ## Unreleased
 
-Nothing yet.
+### Changed
+
+- A deleted FAT32 file whose implied run shares a cluster with another
+  listed deleted entry's run is refused, both sides, naming the other entry
+  (`ADR-0026`). Before, both were recovered and at least one was wrong.
+- Library API of `taphonomy::analysis` and `taphonomy::fat_recovery`
+  (`ADR-0026`): `Event::SharedRun` is a new variant, recorded where
+  `Event::Recoverable` was for a run another run shares, and
+  `Assessment::SharedRun` is a new variant of the assessment. Code that
+  matches either enum exhaustively must handle it. `assess_claimed` and the
+  new module `taphonomy::fat_claims` carry the claims; `assess` and
+  `assess_listed` are unchanged and know no claims.
+- A volume with more than 1,048,576 claims (`fat_claims::MAX_CLAIMS`, a
+  bound the project chose to limit memory, not a specification limit) has
+  no free run decided by that rule: each is refused with "not decided, the
+  claims bound was reached" and counted as a coverage gap, so coverage is
+  incomplete (`ADR-0026`). Library API: `Event::ClaimsBoundReached` and
+  `Assessment::ClaimsBoundReached` are new variants, and
+  `RunCounts::not_decided` counts them.
+- A free run the first walk of its volume did not collect is refused the
+  same way, with "not decided, the run was not collected in the first walk",
+  counted as refused and as a coverage gap (`ADR-0026`). The two walks
+  should collect the same runs; this is the guard where they do not.
+  Library API: `Event::RunNotCollected` and `Assessment::RunNotCollected`
+  are new variants.
 
 ## 0.3.0 - 2026-12-01
 

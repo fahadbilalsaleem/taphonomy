@@ -214,8 +214,9 @@ fn a_written_artifact_holds_the_declared_size_without_slack() {
 ///
 /// On `fat32-fragmented-live-gap.img` slot 2's implied run reaches cluster
 /// 5, which the live `S2.BIN` holds, so `ADR-0010` Decision C refuses it
-/// before any content is read. Two other entries recover, so this asserts
-/// which files appear rather than that none do.
+/// before any content is read. One other entry recovers (c2 s6; since
+/// `ADR-0026` c2 s4 is refused too, sharing cluster 6 with slot 2's run), so
+/// this asserts which files appear rather than that none do.
 #[test]
 fn a_refused_entry_writes_no_artifact() {
     let dir = scratch("refused");
@@ -249,6 +250,13 @@ fn a_refused_entry_writes_no_artifact() {
 ///
 /// This is the project's characteristic false positive with a file on disk
 /// behind it, which is the form an operator would actually be handed.
+///
+/// Changed by `ADR-0026`. The entry of `FRAG.BIN` (slot 2) and the entries
+/// of the spacer files in clusters 5 and 6 (slots 3 and 4) name runs that
+/// share a cluster, so all three are refused and nothing is written for
+/// them. Slot 6, the spacer that held cluster 8, still names a run no other
+/// shares, and its artifact is the wrong-but-whole one: 512 bytes holding
+/// `FRAG.BIN`'s third fragment, and not that entry's own file.
 #[test]
 fn a_fragmented_file_is_written_whole_and_is_not_the_file() {
     let dir = scratch("fragmented");
@@ -261,7 +269,13 @@ fn a_fragmented_file_is_written_whole_and_is_not_the_file() {
 
     assert!(output.status.success(), "{}", stderr(&output));
 
-    let artifact = dir.join("p1-c2-s2-first-4.bin");
+    // The run implied by `FRAG.BIN`'s own entry is no longer recovered.
+    assert!(
+        !dir.join("p1-c2-s2-first-4.bin").exists(),
+        "the fragmented file's run shares clusters 5 and 6 with two other entries"
+    );
+
+    let artifact = dir.join("p1-c2-s6-first-8.bin");
     assert!(artifact.exists(), "{}", stdout(&output));
 
     let written = digest_of_file(&artifact);
@@ -274,7 +288,39 @@ fn a_fragmented_file_is_written_whole_and_is_not_the_file() {
     );
     assert!(stdout(&output).contains(&written.to_string()));
 
-    // And what was read is not the file.
+    // And what was read is not the entry's file. Slot 6 is `S5.BIN`, which
+    // `build_fragmented_volume` in `scripts/generate-fixtures.sh` writes as
+    // twenty lines `taphonomy spacer5 block NNNNNN`, truncated to one
+    // 512-byte cluster. The content is rebuilt here from that, and not from
+    // anything the tool read.
+    let own_file: Vec<u8> = (0..20)
+        .flat_map(|j| format!("taphonomy spacer5 block {j:06}\n").into_bytes())
+        .take(512)
+        .collect();
+    assert_eq!(own_file.len(), 512, "the generator's file fills a cluster");
+    let own = hash_reader(&mut own_file.as_slice())
+        .expect("hashing the entry's own file")
+        .digest;
+    assert_ne!(
+        written, own,
+        "the entry recovered its own file, which the fixture's layout rules out"
+    );
+
+    // What it holds is `FRAG.BIN`'s third fragment, which the generator
+    // writes as 56 lines `taphonomy fragment block NNNNNN`, truncated to
+    // three clusters, into clusters 4, 6 and 8. Cluster 8 is its bytes
+    // 1024 to 1535.
+    let fragment: Vec<u8> = (0..56)
+        .flat_map(|j| format!("taphonomy fragment block {j:06}\n").into_bytes())
+        .take(1_536)
+        .skip(1_024)
+        .collect();
+    let third = hash_reader(&mut fragment.as_slice())
+        .expect("hashing the third fragment")
+        .digest;
+    assert_eq!(written, third);
+
+    // Nor is it the whole of `FRAG.BIN`, as EXP-0004 measured.
     assert_ne!(
         written.to_string(),
         FRAG_CONTENT_HEX,
@@ -285,7 +331,7 @@ fn a_fragmented_file_is_written_whole_and_is_not_the_file() {
     // Whole, and wrong: the declared size was written, so nothing about the
     // artifact's size tells an operator it is the wrong content.
     let size = fs::metadata(&artifact).expect("the artifact").len();
-    assert_eq!(size, 1_536);
+    assert_eq!(size, 512);
 }
 
 /// A destination that cannot be written reports each artifact as not
@@ -368,17 +414,19 @@ fn the_files_inside_a_deleted_subtree_are_recovered() {
     assert!(text.contains("coverage     complete"), "{text}");
 }
 
-/// `ADR-0016` Decision F and section 11 condition 7. Two entries at the
-/// same slot of different directories, naming the same first cluster, are
-/// written as two files.
+/// `ADR-0026`. Two entries at the same slot of different directories,
+/// naming the same first cluster, are both refused, each naming the other,
+/// and nothing is written.
 ///
 /// In `fat32-slot-collision.img` both are slot 2, one in cluster 3 and one
-/// in cluster 4, and both name cluster 5. Under `ADR-0015` Decision D both
-/// were `slot-2-cluster-5.bin`, so the second was reported as a file that
-/// already existed. The entry's own cluster in the name is what separates
-/// them, and both hold the same content because both name the same run.
+/// in cluster 4, and both name cluster 5, whose content is
+/// `COLLISION_DIGEST_HEX`. Until `ADR-0026` both were written, as two files
+/// told apart by the entry's own cluster in the name (`ADR-0016` Decision F,
+/// condition 7). That property is now tested on `Destination::path` in
+/// `src/extraction.rs`, where no two entries need to share a run for it to
+/// be shown. The cluster, never read, is not hashed either.
 #[test]
-fn two_entries_at_the_same_slot_of_different_directories_are_two_files() {
+fn two_entries_at_the_same_slot_of_different_directories_are_refused_naming_each_other() {
     let dir = scratch("collision");
     let output = run(&[
         &fixture("fat32-slot-collision.img"),
@@ -390,15 +438,18 @@ fn two_entries_at_the_same_slot_of_different_directories_are_two_files() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let text = stdout(&output);
-    assert!(!text.contains("exists"), "{text}");
+    assert!(
+        text.contains("c3 s2     run 5-5, 6 bytes, REFUSED: cluster 5 is also claimed by c4 s2"),
+        "{text}"
+    );
+    assert!(
+        text.contains("c4 s2     run 5-5, 6 bytes, REFUSED: cluster 5 is also claimed by c3 s2"),
+        "{text}"
+    );
+    assert!(!text.contains(COLLISION_DIGEST_HEX), "{text}");
 
     let written = written_files(&dir);
-    assert_eq!(written.len(), 2, "wrote {written:?}");
-    for name in ["p1-c3-s2-first-5.bin", "p1-c4-s2-first-5.bin"] {
-        let path = dir.join(name);
-        assert!(path.exists(), "{name} missing from {written:?}");
-        assert_eq!(digest_of_file(&path).to_string(), COLLISION_DIGEST_HEX);
-    }
+    assert!(written.is_empty(), "wrote {written:?}");
 }
 
 /// Two partitions, each with a deleted entry at root slot 1 naming cluster

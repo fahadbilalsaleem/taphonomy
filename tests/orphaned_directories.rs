@@ -119,6 +119,9 @@ impl Sink for RecordingSink {
             Event::NotAssessed { listing, .. } => self.note_listing(listing),
             Event::Ineligible { listing, .. } => self.note_listing(listing),
             Event::RunBroken { listing, .. } => self.note_listing(listing),
+            Event::SharedRun { listing, .. } => self.note_listing(listing),
+            Event::ClaimsBoundReached { listing, .. } => self.note_listing(listing),
+            Event::RunNotCollected { listing, .. } => self.note_listing(listing),
             Event::Recoverable { listing, .. } => self.note_listing(listing),
             Event::Extracted { extraction, .. } => {
                 self.extracted

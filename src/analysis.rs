@@ -27,6 +27,7 @@ use crate::exfat_directory::{
     ExFatDirectoryError, ExFatFile, ExFatPosition, SetRefusal,
 };
 use crate::exfat_recovery::ExFatExtractionError;
+use crate::fat_claims::{Claim, Claims, MAX_CLAIMS, Rival};
 use crate::fat_directory::{
     DeletedDirectory, DeletedDirectoryRefusal, DeletedKind, Directory, DirectoryError, Entry,
     EntryKind, FirstByte, associate, begins_directory, enumerate_deleted_directory,
@@ -34,7 +35,7 @@ use crate::fat_directory::{
 };
 use crate::fat_recovery::{
     Assessment, ClusterRun, Destination, Extraction, Ineligible, Listing, Output, RecoveryError,
-    assess_listed, extract,
+    assess_claimed, extract, implied_run,
 };
 use crate::fat32::{Fat32BootSector, Fat32Error, parse_boot_sector};
 use crate::filesystem::{
@@ -291,6 +292,44 @@ pub enum Event<'a> {
         entry: &'a Entry,
         run: ClusterRun,
         first_allocated: u32,
+    },
+
+    /// A deleted entry whose implied run is free and shares a cluster with
+    /// another deleted entry's run. `ADR-0026`. Recorded in the place
+    /// [`Event::Recoverable`] takes for a run no other shares; nothing
+    /// follows it, because the run is not read.
+    SharedRun {
+        listing: Listing,
+        part: DirectoryPart,
+        entry: &'a Entry,
+        run: ClusterRun,
+        /// The lowest cluster of the run that another run also holds.
+        shared_cluster: u32,
+        /// The entry holding it; of several, the lowest by `(cluster, slot)`.
+        rival: Rival,
+    },
+
+    /// A deleted entry whose implied run is free and which was not decided:
+    /// the volume held more claims than `fat_claims::MAX_CLAIMS`, so whether
+    /// another run shares a cluster with it is not known. `ADR-0026`. It is
+    /// refused and counted as a coverage gap; nothing follows it.
+    ClaimsBoundReached {
+        listing: Listing,
+        part: DirectoryPart,
+        entry: &'a Entry,
+        run: ClusterRun,
+    },
+
+    /// A deleted entry whose implied run is free and which the first walk of
+    /// its volume did not collect, so whether another run shares a cluster
+    /// with it is not known. `ADR-0026`. The two walks disagreed; the bound
+    /// was not reached. Refused and counted as a coverage gap, as
+    /// [`Event::ClaimsBoundReached`] is; nothing follows it.
+    RunNotCollected {
+        listing: Listing,
+        part: DirectoryPart,
+        entry: &'a Entry,
+        run: ClusterRun,
     },
 
     /// A deleted entry whose implied run is free.
@@ -560,6 +599,12 @@ pub struct RunCounts {
     /// clusters after it were never visited. `ADR-0017` Decision D.
     orphan_search_stopped: usize,
 
+    /// A deleted entry whose run was free and was refused undecided,
+    /// because its volume held more claims than the bound or the first walk
+    /// did not collect it. `ADR-0026`. Also counted in `refused`; it is a gap
+    /// because the run was not examined.
+    not_decided: usize,
+
     /// A deleted entry whose assessment failed.
     not_assessed: usize,
 
@@ -747,6 +792,12 @@ impl RunCounts {
     /// A volume whose orphan search an evidence error stopped.
     pub const fn orphan_search_stopped(&self) -> usize {
         self.orphan_search_stopped
+    }
+
+    /// A deleted entry whose free run was refused undecided, because its
+    /// volume held more claims than the bound. `ADR-0026`.
+    pub const fn not_decided(&self) -> usize {
+        self.not_decided
     }
 
     /// A deleted entry whose assessment failed.
@@ -942,6 +993,7 @@ impl RunCounts {
             + self.unsupported
             + self.boot_rejected
             + self.root_unread
+            + self.not_decided
             + self.not_assessed
             + self.not_extracted
             + self.not_delivered
@@ -1400,12 +1452,152 @@ fn report_volume<R: EvidenceReader>(
 /// partitions, for the same reason a read failure does not: hashing already
 /// succeeded and that result stands on its own. It is counted, and where no
 /// volume was analysed it leaves the run's coverage `none`.
+///
+/// `ADR-0026` Decision E. The volume is walked twice, the same way. The
+/// first walk collects the run every entry implies and reports nothing: its
+/// events go to a sink that drops them, its counts to a throwaway, and no
+/// file is read or written. The second reports as it always did, with every
+/// claim known, so only the lines of the entries a shared run refuses, and
+/// the counts, differ.
 fn report_root_directory<R: EvidenceReader>(
     evidence: &mut R,
     boot: &Fat32BootSector,
     extent: VolumeExtent,
     partition: u16,
     options: Options<'_>,
+    counts: &mut RunCounts,
+    sink: &mut dyn Sink,
+) {
+    report_root_directory_within(
+        evidence, boot, extent, partition, options, MAX_CLAIMS, counts, sink,
+    );
+}
+
+/// [`report_root_directory`], collecting at most `max_claims` claims.
+///
+/// `ADR-0026`. A volume with more claims than that has none of them kept and
+/// no free run decided by the shared-run rule: each is refused and counted
+/// as a gap, because recovering without the check would be unsafe and
+/// refusing is not. The bound is a parameter so that a test can make it
+/// small; the run passes [`MAX_CLAIMS`].
+#[allow(clippy::too_many_arguments)]
+fn report_root_directory_within<R: EvidenceReader>(
+    evidence: &mut R,
+    boot: &Fat32BootSector,
+    extent: VolumeExtent,
+    partition: u16,
+    options: Options<'_>,
+    max_claims: usize,
+    counts: &mut RunCounts,
+    sink: &mut dyn Sink,
+) {
+    let mut collected = Collected {
+        claims: Vec::new(),
+        max_claims,
+        overflowed: false,
+    };
+    walk_volume(
+        evidence,
+        boot,
+        extent,
+        partition,
+        options,
+        &mut Pass::Collect(&mut collected),
+        &mut RunCounts::default(),
+        &mut Silent(&*sink),
+    );
+    let claims = if collected.overflowed {
+        Claims::bound_reached()
+    } else {
+        Claims::new(collected.claims)
+    };
+
+    walk_volume(
+        evidence,
+        boot,
+        extent,
+        partition,
+        options,
+        &mut Pass::Report(&claims),
+        counts,
+        sink,
+    );
+}
+
+/// One of the two walks of a volume.
+enum Pass<'a> {
+    /// Collect the run of every entry that would be assessed, in the order
+    /// the walk meets them. Nothing is assessed, read or reported.
+    Collect(&'a mut Collected),
+
+    /// Assess and report each entry, a run that shares a cluster with a
+    /// collected one being refused.
+    Report(&'a Claims),
+}
+
+/// What the first walk has collected, and the bound it collects up to.
+struct Collected {
+    claims: Vec<Claim>,
+    max_claims: usize,
+    /// Set when a claim came that would have been the `max_claims + 1`th.
+    /// The claims are then incomplete and are not used.
+    overflowed: bool,
+}
+
+/// A sink for the first walk: it drops every event and stops where the real
+/// sink stops, so that the walk ends where the second will.
+struct Silent<'a>(&'a dyn Sink);
+
+impl Sink for Silent<'_> {
+    fn record(&mut self, _event: Event<'_>) {}
+
+    fn stopped(&self) -> bool {
+        self.0.stopped()
+    }
+}
+
+/// Collects the claims of `entries`, as [`report_recovery`] would assess
+/// them, up to the bound `fat_claims` states: past it nothing more is
+/// collected and `overflowed` is set.
+fn collect_claims(
+    entries: &[Entry],
+    listing: Listing,
+    boot: &Fat32BootSector,
+    sink: &dyn Sink,
+    collected: &mut Collected,
+) {
+    for entry in entries {
+        if sink.stopped() || collected.overflowed {
+            break;
+        }
+        if let Some(run) = implied_run(entry, listing, boot) {
+            if collected.claims.len() >= collected.max_claims {
+                collected.overflowed = true;
+                // The claims are not used, so they are not kept either.
+                collected.claims = Vec::new();
+                break;
+            }
+            collected.claims.push(Claim {
+                first: run.first_cluster,
+                last: run.last_cluster(),
+                owner: Rival {
+                    cluster: entry.cluster,
+                    slot: entry.slot,
+                },
+            });
+        }
+    }
+}
+
+/// Walks a volume once, as `pass` says.
+#[allow(clippy::too_many_arguments)]
+fn walk_volume<R: EvidenceReader>(
+    evidence: &mut R,
+    boot: &Fat32BootSector,
+    extent: VolumeExtent,
+    partition: u16,
+    options: Options<'_>,
+    pass: &mut Pass<'_>,
     counts: &mut RunCounts,
     sink: &mut dyn Sink,
 ) {
@@ -1443,6 +1635,7 @@ fn report_root_directory<R: EvidenceReader>(
         Listing::Walked,
         DirectoryPart::Entries,
         options,
+        pass,
         counts,
         sink,
     );
@@ -1455,6 +1648,7 @@ fn report_root_directory<R: EvidenceReader>(
         Listing::Walked,
         DirectoryPart::Residue,
         options,
+        pass,
         counts,
         sink,
     );
@@ -1473,13 +1667,14 @@ fn report_root_directory<R: EvidenceReader>(
             &mut seen,
             &mut pending,
             options,
+            pass,
             counts,
             sink,
         );
     }
 
     search_orphaned_directories(
-        evidence, boot, extent, partition, &mut seen, &named, options, counts, sink,
+        evidence, boot, extent, partition, &mut seen, &named, options, pass, counts, sink,
     );
 }
 
@@ -1502,6 +1697,7 @@ fn search_orphaned_directories<R: EvidenceReader>(
     seen: &mut HashSet<u32>,
     named: &HashSet<u32>,
     options: Options<'_>,
+    pass: &mut Pass<'_>,
     counts: &mut RunCounts,
     sink: &mut dyn Sink,
 ) {
@@ -1597,6 +1793,7 @@ fn search_orphaned_directories<R: EvidenceReader>(
             Listing::Orphaned,
             DirectoryPart::Entries,
             options,
+            pass,
             counts,
             sink,
         );
@@ -1609,6 +1806,7 @@ fn search_orphaned_directories<R: EvidenceReader>(
             Listing::Orphaned,
             DirectoryPart::Residue,
             options,
+            pass,
             counts,
             sink,
         );
@@ -1710,6 +1908,7 @@ fn report_subdirectory<R: EvidenceReader>(
     seen: &mut HashSet<u32>,
     pending: &mut VecDeque<Pending>,
     options: Options<'_>,
+    pass: &mut Pass<'_>,
     counts: &mut RunCounts,
     sink: &mut dyn Sink,
 ) {
@@ -1808,6 +2007,7 @@ fn report_subdirectory<R: EvidenceReader>(
         Listing::Walked,
         DirectoryPart::Entries,
         options,
+        pass,
         counts,
         sink,
     );
@@ -1820,6 +2020,7 @@ fn report_subdirectory<R: EvidenceReader>(
         Listing::Walked,
         DirectoryPart::Residue,
         options,
+        pass,
         counts,
         sink,
     );
@@ -1863,9 +2064,19 @@ fn report_recovery<R: EvidenceReader>(
     listing: Listing,
     part: DirectoryPart,
     options: Options<'_>,
+    pass: &mut Pass<'_>,
     counts: &mut RunCounts,
     sink: &mut dyn Sink,
 ) {
+    // `ADR-0026` Decision E. The first walk only collects.
+    let claims = match pass {
+        Pass::Collect(collected) => {
+            collect_claims(entries, listing, boot, &*sink, collected);
+            return;
+        }
+        Pass::Report(claims) => *claims,
+    };
+
     // `ADR-0017` Decision C. An orphaned listing's files are not deleted;
     // `listing` says so. `part` says whether `entries` is the directory's
     // current listing or its residue past the terminator. Both are
@@ -1875,7 +2086,7 @@ fn report_recovery<R: EvidenceReader>(
         if sink.stopped() {
             break;
         }
-        let assessment = match assess_listed(entry, listing, boot, extent, evidence) {
+        let assessment = match assess_claimed(entry, listing, boot, extent, evidence, claims) {
             Ok(None) => continue,
             Ok(Some(assessment)) => assessment,
             Err(e) => {
@@ -1930,6 +2141,47 @@ fn report_recovery<R: EvidenceReader>(
                     first_allocated,
                 });
                 counts.refused += 1;
+            }
+            // `ADR-0026` Decision D: counted with the other refusals, and
+            // the entry was examined, so coverage does not change.
+            Assessment::SharedRun {
+                run,
+                shared_cluster,
+                rival,
+            } => {
+                sink.record(Event::SharedRun {
+                    listing,
+                    part,
+                    entry,
+                    run,
+                    shared_cluster,
+                    rival,
+                });
+                counts.refused += 1;
+            }
+            // `ADR-0026`. Refused, and a gap besides: the run was not
+            // examined, so the summary may not call the coverage complete.
+            Assessment::ClaimsBoundReached { run } => {
+                sink.record(Event::ClaimsBoundReached {
+                    listing,
+                    part,
+                    entry,
+                    run,
+                });
+                counts.refused += 1;
+                counts.not_decided += 1;
+            }
+            // `ADR-0026`. Counted as the bound's refusal is: refused and a
+            // gap, because the two walks disagreed about this entry.
+            Assessment::RunNotCollected { run } => {
+                sink.record(Event::RunNotCollected {
+                    listing,
+                    part,
+                    entry,
+                    run,
+                });
+                counts.refused += 1;
+                counts.not_decided += 1;
             }
             Assessment::Recoverable(found) => {
                 counts.free_runs += 1;
@@ -1997,6 +2249,7 @@ fn report_recovery<R: EvidenceReader>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evidence::tests::MemoryImage;
 
     /// A reference digest, for the invocations that supply one. Its value
     /// never reaches a comparison here: these tests exercise the counts,
@@ -2233,5 +2486,351 @@ mod tests {
         };
 
         assert_eq!(counts.differed(recovering(None)), 0);
+    }
+
+    // `ADR-0026`. The walk's two passes, on a volume built by hand: a data
+    // cluster is claimed by whatever entry says so, and the FAT shows every
+    // such cluster free. The offsets are written out, as `fat_directory`'s
+    // tests write them, from the geometry of `crate::fat::tests::fat32_sector`.
+
+    const START_LBA: u32 = 2048;
+    const TOTAL_SECTORS: u32 = 129_024;
+    const FAT0_BASE: u64 = 1_064_960;
+    const CLUSTER2_BASE: u64 = 2_081_792;
+    const CLUSTER_BYTES: u64 = 512;
+    const IMAGE_BYTES: u64 = 67_108_864;
+
+    fn extent() -> VolumeExtent {
+        VolumeExtent {
+            start_lba: START_LBA,
+            sector_count: TOTAL_SECTORS,
+        }
+    }
+
+    fn boot() -> Fat32BootSector {
+        use crate::fat32::{
+            OFF_BACKUP_BOOT_SECTOR, OFF_FS_INFO_SECTOR, OFF_ROOT_CLUSTER, parse_boot_sector,
+        };
+
+        let mut s = crate::fat::tests::fat32_sector();
+        s[OFF_ROOT_CLUSTER..OFF_ROOT_CLUSTER + 4].copy_from_slice(&2u32.to_le_bytes());
+        s[OFF_FS_INFO_SECTOR..OFF_FS_INFO_SECTOR + 2].copy_from_slice(&1u16.to_le_bytes());
+        s[OFF_BACKUP_BOOT_SECTOR..OFF_BACKUP_BOOT_SECTOR + 2].copy_from_slice(&6u16.to_le_bytes());
+
+        parse_boot_sector(&s, extent()).expect("the synthetic boot sector is valid FAT32")
+    }
+
+    /// A short directory entry, 32 bytes: `name`, attribute, first cluster
+    /// and size at the offsets the specification gives.
+    fn slot(name: &[u8; 11], attr: u8, first_cluster: u32, size: u32) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..11].copy_from_slice(name);
+        e[0x0B] = attr;
+        e[0x14..0x16].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+        e[0x1A..0x1C].copy_from_slice(&(first_cluster as u16).to_le_bytes());
+        e[0x1C..0x20].copy_from_slice(&size.to_le_bytes());
+        e
+    }
+
+    const ARCHIVE: u8 = 0x20;
+    const DIRECTORY: u8 = 0x10;
+
+    /// A deleted file's entry: its first name byte is `0xE5`.
+    fn deleted(first_cluster: u32) -> [u8; 32] {
+        slot(b"\xE5ONE    TXT", ARCHIVE, first_cluster, 512)
+    }
+
+    /// Writes `entries` into directory cluster `cluster`, at the slots given.
+    fn write_directory(image: &mut MemoryImage, cluster: u32, entries: &[(usize, [u8; 32])]) {
+        let mut bytes = vec![0u8; CLUSTER_BYTES as usize];
+        for (index, entry) in entries {
+            bytes[index * 32..(index + 1) * 32].copy_from_slice(entry);
+        }
+        image.write(CLUSTER2_BASE + (cluster as u64 - 2) * CLUSTER_BYTES, &bytes);
+    }
+
+    /// A volume whose root directory is cluster 2 and holds `root`.
+    fn volume(root: &[(usize, [u8; 32])]) -> MemoryImage {
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        write_directory(&mut image, 2, root);
+        image.write(FAT0_BASE + 2 * 4, &0x0FFF_FFF8u32.to_le_bytes());
+        image
+    }
+
+    /// What the second pass decided, by `(cluster, slot)` of the entry.
+    #[derive(Default)]
+    struct Decided {
+        /// Each refused entry and the rival it names.
+        shared: Vec<((u32, usize), (u32, usize))>,
+        recoverable: Vec<(u32, usize)>,
+        /// Each entry refused undecided, the claims bound being reached.
+        undecided: Vec<(u32, usize)>,
+    }
+
+    impl Sink for Decided {
+        fn record(&mut self, event: Event<'_>) {
+            match event {
+                Event::ClaimsBoundReached { entry, .. } => {
+                    self.undecided.push((entry.cluster, entry.slot))
+                }
+                Event::SharedRun { entry, rival, .. } => self
+                    .shared
+                    .push(((entry.cluster, entry.slot), (rival.cluster, rival.slot))),
+                Event::Recoverable { entry, .. } => {
+                    self.recoverable.push((entry.cluster, entry.slot))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn walk(image: &mut MemoryImage) -> (RunCounts, Decided) {
+        let mut counts = RunCounts::default();
+        let mut decided = Decided::default();
+        report_root_directory(
+            image,
+            &boot(),
+            extent(),
+            1,
+            reporting(),
+            &mut counts,
+            &mut decided,
+        );
+        (counts, decided)
+    }
+
+    /// Decision A: an entry past the terminator is a claim like any other.
+    #[test]
+    fn an_entry_in_the_residue_claims_its_run() {
+        let mut image = volume(&[(0, deleted(10)), (5, deleted(10))]);
+
+        let (counts, decided) = walk(&mut image);
+
+        assert_eq!(decided.shared, [((2, 0), (2, 5)), ((2, 5), (2, 0))]);
+        assert!(decided.recoverable.is_empty());
+        assert_eq!(counts.refused(), 2);
+        assert_eq!(counts.free_runs(), 0);
+    }
+
+    /// Decision A: a file of a listing nothing names is a claim, though it is
+    /// live there, and the deleted entry it shares a cluster with is refused
+    /// beside it.
+    #[test]
+    fn a_file_of_an_orphaned_listing_claims_its_run() {
+        let mut image = volume(&[(0, deleted(10))]);
+        write_directory(
+            &mut image,
+            20,
+            &[
+                (0, slot(b".          ", DIRECTORY, 20, 0)),
+                (1, slot(b"..         ", DIRECTORY, 0, 0)),
+                (2, slot(b"LIVE    TXT", ARCHIVE, 10, 512)),
+            ],
+        );
+
+        let (counts, decided) = walk(&mut image);
+
+        assert_eq!(decided.shared, [((2, 0), (20, 2)), ((20, 2), (2, 0))]);
+        assert!(decided.recoverable.is_empty());
+        assert_eq!(counts.refused(), 2);
+    }
+
+    /// Decision A: a live file of a walked listing is not a claim. The FAT
+    /// already marks its clusters, and here (where it is built free) the
+    /// deleted entry beside it is not refused for sharing them.
+    #[test]
+    fn a_live_file_of_a_walked_listing_is_not_a_claim() {
+        let mut image = volume(&[
+            (0, slot(b"LIVE    TXT", ARCHIVE, 10, 512)),
+            (1, deleted(10)),
+        ]);
+
+        let (counts, decided) = walk(&mut image);
+
+        assert!(decided.shared.is_empty());
+        assert_eq!(decided.recoverable, [(2, 1)]);
+        assert_eq!(counts.refused(), 0);
+    }
+
+    /// An evidence double that counts the reads made of it.
+    struct Counting {
+        image: MemoryImage,
+        reads: usize,
+    }
+
+    impl EvidenceReader for Counting {
+        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+            self.reads += 1;
+            self.image.read_exact_at(offset, buf)
+        }
+    }
+
+    /// A sink that has stopped before the volume is reached.
+    struct Stopped;
+
+    impl Sink for Stopped {
+        fn record(&mut self, _event: Event<'_>) {}
+
+        fn stopped(&self) -> bool {
+            true
+        }
+    }
+
+    /// Decision E: the first walk ends where the second does. Searching every
+    /// data cluster of the volume for orphaned directories reads once per
+    /// cluster, and a stopped sink must spare both passes that.
+    #[test]
+    fn a_stopped_sink_ends_both_walks_at_once() {
+        let mut evidence = Counting {
+            image: volume(&[(0, deleted(10))]),
+            reads: 0,
+        };
+
+        report_root_directory(
+            &mut evidence,
+            &boot(),
+            extent(),
+            1,
+            reporting(),
+            &mut RunCounts::default(),
+            &mut Stopped,
+        );
+
+        assert!(
+            evidence.reads < 10,
+            "{} reads: a walk went on after the sink stopped",
+            evidence.reads
+        );
+    }
+
+    /// Decision E: a run nothing else shares is decided as it always was,
+    /// and the first walk leaves no trace in the counts.
+    #[test]
+    fn runs_that_share_nothing_are_decided_as_before() {
+        let mut image = volume(&[(0, deleted(10)), (1, deleted(11))]);
+
+        let (counts, decided) = walk(&mut image);
+
+        assert!(decided.shared.is_empty());
+        assert_eq!(decided.recoverable, [(2, 0), (2, 1)]);
+        assert_eq!(counts.free_runs(), 2);
+        assert_eq!(counts.refused(), 0);
+        assert_eq!(counts.volumes_analysed(), 1);
+    }
+
+    /// The FAT32 volume of a generated fixture, found from its MBR: the
+    /// first partition entry's start LBA (offset 454) and length (458).
+    fn fixture_volume(name: &str) -> (crate::EvidenceFile, Fat32BootSector, VolumeExtent) {
+        let mut evidence = crate::EvidenceFile::open(format!("fixtures/partition/{name}"))
+            .expect("opening the fixture; run ./scripts/generate-fixtures.sh first");
+        let mut mbr = [0u8; 512];
+        evidence
+            .read_exact_at(0, &mut mbr)
+            .expect("reading the MBR");
+        let extent = VolumeExtent {
+            start_lba: u32::from_le_bytes(mbr[454..458].try_into().expect("four bytes")),
+            sector_count: u32::from_le_bytes(mbr[458..462].try_into().expect("four bytes")),
+        };
+        let mut vbr = [0u8; VBR_SIZE];
+        evidence
+            .read_exact_at(u64::from(extent.start_lba) * 512, &mut vbr)
+            .expect("reading the boot sector");
+        let boot = parse_boot_sector(&vbr, extent).expect("the fixture's boot sector is valid");
+        (evidence, boot, extent)
+    }
+
+    fn walk_fixture(name: &str, max_claims: usize) -> (RunCounts, Decided) {
+        let (mut evidence, boot, extent) = fixture_volume(name);
+        let mut counts = RunCounts::default();
+        let mut decided = Decided::default();
+        report_root_directory_within(
+            &mut evidence,
+            &boot,
+            extent,
+            1,
+            reporting(),
+            max_claims,
+            &mut counts,
+            &mut decided,
+        );
+        (counts, decided)
+    }
+
+    /// `ADR-0026`. With the bound at one, `fat32-fragmented-deleted.img`'s
+    /// five free runs (slots 2 to 6) are all refused undecided, each counted
+    /// as a refusal and as a gap, and coverage is incomplete.
+    #[test]
+    fn a_volume_past_the_claims_bound_has_every_free_run_refused_undecided() {
+        let (counts, decided) = walk_fixture("fat32-fragmented-deleted.img", 1);
+
+        assert_eq!(decided.undecided, [(2, 2), (2, 3), (2, 4), (2, 5), (2, 6)]);
+        assert!(decided.shared.is_empty());
+        assert!(decided.recoverable.is_empty());
+        assert_eq!(counts.refused(), 5);
+        assert_eq!(counts.not_decided(), 5);
+        assert_eq!(counts.free_runs(), 0);
+        assert_eq!(counts.coverage(), Coverage::Incomplete);
+    }
+
+    /// The bound is the number of claims held: five claims fit in five, and
+    /// the volume is decided as always; one fewer and it is not.
+    #[test]
+    fn the_bound_is_the_number_of_claims_held() {
+        let (counts, decided) = walk_fixture("fat32-fragmented-deleted.img", 5);
+        assert!(decided.undecided.is_empty());
+        assert_eq!(decided.shared.len(), 3);
+        assert_eq!(counts.coverage(), Coverage::Complete);
+
+        let (counts, decided) = walk_fixture("fat32-fragmented-deleted.img", 4);
+        assert_eq!(decided.undecided.len(), 5);
+        assert_eq!(counts.coverage(), Coverage::Incomplete);
+    }
+
+    /// At the bound a run uses (`MAX_CLAIMS`) nothing changes on this
+    /// fixture: three refused for sharing, two free, no gap.
+    #[test]
+    fn at_the_default_bound_nothing_is_undecided() {
+        let (mut evidence, boot, extent) = fixture_volume("fat32-fragmented-deleted.img");
+        let mut counts = RunCounts::default();
+        let mut decided = Decided::default();
+        report_root_directory(
+            &mut evidence,
+            &boot,
+            extent,
+            1,
+            reporting(),
+            &mut counts,
+            &mut decided,
+        );
+
+        assert!(decided.undecided.is_empty());
+        assert_eq!(decided.shared.len(), 3);
+        assert_eq!(decided.recoverable, [(2, 5), (2, 6)]);
+        assert_eq!(counts.refused(), 3);
+        assert_eq!(counts.not_decided(), 0);
+        assert_eq!(counts.coverage(), Coverage::Complete);
+    }
+
+    /// Only a run the FAT shows free is refused undecided: one it shows
+    /// broken is refused for that, as it always was.
+    #[test]
+    fn a_broken_run_is_still_refused_for_the_fat_past_the_bound() {
+        let (counts, decided) = walk_fixture("fat32-fragmented-live-gap.img", 1);
+
+        // c2 s2 reaches cluster 5, which a live file holds; s4 and s6 read free.
+        assert_eq!(decided.undecided, [(2, 4), (2, 6)]);
+        assert_eq!(counts.refused(), 3);
+        assert_eq!(counts.not_decided(), 2);
+    }
+
+    #[test]
+    fn a_free_run_not_decided_is_a_gap() {
+        let counts = RunCounts {
+            volumes_analysed: 1,
+            not_decided: 1,
+            ..RunCounts::default()
+        };
+
+        assert_eq!(counts.coverage(), Coverage::Incomplete);
     }
 }

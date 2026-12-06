@@ -123,9 +123,13 @@ both share the generator's `build_fragmented_volume`.
 
 `fat32-fragmented-deleted.img` holds a deleted file whose three clusters
 were not adjacent, with the clusters between its fragments freed as well.
-On it, three of the five deleted entries recover content that is not their
-own file's, and the tool reports all five identically: every cluster free,
-no refusal, a digest for each.
+On it, three of the five deleted entries (slots 2, 4 and 6) hold content
+that is not their own file's. Until `ADR-0026` the tool recovered all
+five. It now refuses slots 2, 3 and 4, whose implied runs share clusters:
+two wrong files and one right one (`S2.BIN`, slot 3). It still recovers
+slot 6, `S5.BIN`, whose cluster holds `FRAG.BIN`'s third fragment and
+which no other entry's run reaches: the false positive this entry
+describes.
 
 `fat32-fragmented-live-gap.img` is the same construction with the clusters
 between the fragments still allocated to live files. The run the fragmented
@@ -133,11 +137,14 @@ entry implies reaches cluster 5, which the live `S2.BIN` holds, so the
 entry is refused before any content is read. This is the arrangement the
 tool handles correctly, and the refusal is reached with no byte written by
 this project, where `fat32-recover-collision.img` needs a poked size to
-produce one.
+produce one. Since `ADR-0026` slot 4 of this image is refused as well:
+its run, cluster 6, lies inside the run slot 2 implies, and that cluster
+holds `FRAG.BIN`'s second fragment.
 
 The run reports both images as covered completely, which is correct and is
 a statement about reach alone: everything the tool could reach was
-analysed. Three of the first image's five recoveries are still wrong.
+analysed. One of the first image's two remaining recoveries is still
+wrong.
 Coverage is not an accuracy claim and must not be read as one.
 
 Three arrangements this document previously listed as unmeasured are in
@@ -154,7 +161,9 @@ fact measured. The record is corrected here rather than carried forward:
   single cluster was reallocated to `FRAG.BIN` and never freed again, so
   both recover `FRAG.BIN`'s content rather than their own. EXP-0004
   Appendix A.2 records the digests and notes that this falsifies ADR-0010
-  section 10.2.
+  section 10.2. Since `ADR-0026`, `S3.BIN` is refused, its run sharing
+  cluster 6 with `FRAG.BIN`'s; `S5.BIN` is still recovered wrong.
+  `EXP-0013` measures this class on 320 cards.
 
 What remains unmeasured is large files, a file wrapping from the end of the
 volume to its beginning, and fragments in non-sequential order.

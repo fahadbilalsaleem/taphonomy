@@ -71,6 +71,7 @@ pub mod exfat_recovery;
 pub mod extraction;
 pub mod fat;
 pub mod fat32;
+pub mod fat_claims;
 pub mod fat_directory;
 pub mod fat_recovery;
 pub mod filesystem;

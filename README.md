@@ -44,7 +44,9 @@ the measurement is linked.
   [EXP-0007](docs/development/EXPERIMENTS.md)).
 * Recovers an unfragmented file whose clusters are all free, and refuses
   one whose implied run reaches a cluster in use, naming the cluster
-  ([ADR-0010](docs/decisions/ADR-0010-m7-implementation-decisions.md)).
+  ([ADR-0010](docs/decisions/ADR-0010-m7-implementation-decisions.md)),
+  or shares a cluster with another deleted entry's run, naming that entry
+  ([ADR-0026](docs/decisions/ADR-0026-fat32-shared-runs.md)).
 * Writes each recovered file, reads it back and reports whether what landed
   matches what was read
   ([ADR-0015](docs/decisions/ADR-0015-m10-recovery-output-decisions.md)).
@@ -174,9 +176,10 @@ Taphonomy is early, and deliberately narrow.
 * A FAT32 recovery assumes a file's clusters were contiguous. Deletion
   erases the cluster chain, so for a fragmented file whose clusters have
   since been freed, the run its entry implies can hold content that is
-  not the file's. Taphonomy cannot detect that case, and every recovery
-  carries a caveat saying so. Only a reference digest establishes that
-  content is the file's.
+  not the file's. Where another deleted entry's run shares those
+  clusters, the file is refused (`ADR-0026`); where none does, Taphonomy
+  cannot detect the case, and every recovery carries a caveat saying so.
+  Only a reference digest establishes that content is the file's.
 * An exFAT recovery reads the extent its metadata states, and that
   metadata can pass every check while the clusters hold stale data that
   is not zeros. Such data is recovered as if it were the file's; every
