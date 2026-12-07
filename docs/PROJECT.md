@@ -2,7 +2,7 @@
 
 **Project:** Taphonomy
 **Status:** Active development; M15 complete
-**Version:** 0.3.0
+**Version:** 0.3.1
 **Owner:** Fahad Bilal Saleem
 **Repository:** <https://github.com/fahadbilalsaleem/taphonomy>
 **Primary Environment:** Linux via WSL2 on Windows

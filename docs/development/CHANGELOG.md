@@ -7,6 +7,10 @@ history.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.3.1 - 2026-12-08
+
 ### Changed
 
 - A deleted FAT32 file whose implied run shares a cluster with another
@@ -39,6 +43,9 @@ history.
   partition table, covered completely, with no volume analysed and exit
   status 0. Sector 0 is now reported not decided when it lists no partition
   and carries a sign of a boot record, and nothing is analysed (`ADR-0027`).
+  Library API: `SectorZero::NotDecided` and `Event::SectorZeroNotDecided`
+  are new variants, and `partition::BootRecordSign` is a new type; code that
+  matches either enum exhaustively must handle the new variant.
 
 ## 0.3.0 - 2026-12-01
 
