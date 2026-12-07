@@ -141,3 +141,40 @@ carries no zone at all.
 A format check that could tell which of two entries is intact (the
 second set's S8); FAT12 and FAT16; exFAT, whose condition 2 already
 refuses claims it cannot order.
+
+---
+
+## Appendix A: acceptance (2026-12-07)
+
+The decision was implemented by `fe59097`, on top of `aa646e6`, which
+adds `EXP-0013` and its scripts. Section 6's items were checked on
+2026-12-07 by the planning session, under the decision-making the author
+delegated on 2026-11-13 and restated on 2026-12-01, with the release
+build of `fe59097`. With this appendix the decision is accepted.
+
+**Item 1: `EXP-0013`'s cards.** `scripts/experiments/exp-0013-score.py`,
+with the new binary, on the 320 cards `exp-0013-run.sh` builds: on FAT32,
+2260 right, 48 wrong and 604 refused, the figures rule P-all gave from
+the binary of `641e272` (EXP-0013's table). Its expectation lines, which
+describe the earlier binary, differ in exactly 24 places: the three
+entries of scenarios D02d and D07 that share a cluster are refused, at
+both cluster sizes, under all four clocks. No file is missed and no
+failure line is printed.
+
+**Items 2 and 3: CFReDS and the 106-image set.**
+`scripts/experiments/report-diff.sh` against the build of `641e272`
+(`aa646e6` changes no code):
+every exit status is equal, and exactly three images differ,
+`fat32-fragmented-deleted.img`, `fat32-fragmented-live-gap.img` and
+`fat32-slot-collision.img`, in their refused entries' lines and their
+counts. CFReDS dfr-01, 02 and 11 are identical.
+
+**Item 4: the third set's write-order cards.** On the four cards, every
+entry whose run shares a cluster is refused, fourteen in all, ten of
+them wrong files the earlier binary recovered and four right ones; the
+exit statuses are equal. The cards are built outside this repository,
+by the third set's script, so this item cannot be run from the
+repository alone.
+
+**Not measured:** the claims bound on a volume that reaches it, other
+than the tests that set it small; a real device's allocator.

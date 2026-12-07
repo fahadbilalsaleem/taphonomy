@@ -165,15 +165,20 @@ fact measured. The record is corrected here rather than carried forward:
   cluster 6 with `FRAG.BIN`'s; `S5.BIN` is still recovered wrong.
   `EXP-0013` measures this class on 320 cards.
 
-What remains unmeasured is large files, a file wrapping from the end of the
-volume to its beginning, and fragments in non-sequential order.
+`EXP-0013` and its Appendix A measure fragmented, overwritten and
+churned arrangements on 400 cards from two writers, among them fragments
+in non-sequential order and an allocation that wraps to the start of the
+volume. What remains unmeasured is large files and the allocators of
+real devices.
 
-The last of those is blocked rather than merely unbuilt. `mtools` starts
-each free-cluster search from the FAT32 FSINFO next-free hint and, once
-that search has wrapped, takes the free clusters it finds in ascending
-order, so a file whose logical fragment order runs backwards has no
-allocation path. Both routes to one are closed: ADR-0006 section 5.2
-rejects mounting, and a poked FAT chain or `mdoctorfat` falls under
+On those cards a file's fragments are out of order only where its
+allocation wrapped: its first fragment lies after the clusters the rest
+occupy, and the rest ascend. A file whose fragments descend throughout is
+blocked rather than merely unbuilt. `mtools` starts each free-cluster
+search from the FAT32 FSINFO next-free hint and, once that search has
+wrapped, takes the free clusters it finds in ascending order, so such a
+file has no allocation path. Both routes to one are closed: ADR-0006
+section 5.2 rejects mounting, and a poked FAT chain or `mdoctorfat` falls under
 section 5.1's objection to hand-built structure and outside the CFTT
 specification's own testing scope, which excludes file system metadata that
 has been corrupted, modified or otherwise manipulated.

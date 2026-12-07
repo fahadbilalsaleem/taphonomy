@@ -3617,3 +3617,40 @@ on two cards.
 ### Next action
 
 ADR-0026 adopts P-all for FAT32.
+
+### Appendix A: a second writer, mtools (2026-12-07)
+
+The first limit above is one writer. The same ten scenarios were built
+with an unrelated FAT32 writer, mtools 4.0.43 with `mkfs.fat` 4.2
+(`scripts/experiments/exp-0013-mtools-cards.py`), at the same two
+geometries and under the same four clocks: 80 cards, no partition
+table, each card's every block tagged as above, the chains read with
+`mshowfat` and checked against the image before each deletion. Two
+builds give the same `cards.sha256`,
+`2360bb82cd20471d8ddcdf2236aafaf1d2273f90d7292b176f1203ebdba14eed`;
+`fsck.fat -n` finds no error on any card.
+
+mtools allocates after its last allocation and reaches a freed gap only
+when it wraps at the end of the volume, as FatFs's `next` setting does.
+To make the scenarios that need a fragmented or overwritten file, each
+card fills its free clusters with one live file of zeros, frees the
+gaps, then writes the larger file, which lands in them: the way a nearly
+full card fragments. mtools stores the zero clock as 1980-01-01
+00:00:00, the earliest time FAT records.
+
+Scored by `exp-0013-score.py`, binary `641e272`, FAT32:
+
+| rule | right | wrong | refused | lost | caught |
+| --- | --- | --- | --- | --- | --- |
+| today | 1012 | 400 | 180 | – | – |
+| P-all | 860 | 80 | 652 | 152 | 320 |
+| T-all | 898 | 160 | 534 | 114 | 240 |
+
+P-all again keeps the fewest wrong files. The 80 it keeps are in three
+scenarios: 32 are temporary files whose clusters a later fragment took,
+beyond any listed entry's run (16 each in the five-fragment and the
+several-fragmented scenarios), and 48 are in the scenario of 30 files
+written over 200, not checked file by file.
+
+With the binary of `fe59097` (`ADR-0026`), the same scorer gives 860
+right, 80 wrong and 652 refused on these cards: the figures P-all gave.
