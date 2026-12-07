@@ -167,7 +167,9 @@ Taphonomy is early, and deliberately narrow.
   partition tables with 512-byte sectors. A volume with no partition table
   is read when sector 0 is a FAT32 or exFAT boot record that lists no
   partition, as util-linux's libblkid decides; a sector 0 that is neither
-  a table nor a boot record, or is both, is not analysed. A GPT with
+  a table nor a boot record, or is both, is not analysed, nor is one that
+  lists no partition but carries a sign of a boot record no filesystem
+  identifies, which may be a damaged volume (`ADR-0027`). A GPT with
   4096-byte logical blocks, or with no valid header, is not analysed.
   On NIST's nine GPT exFAT images the binary decides 49 of 51 deleted
   sets as EXP-0011's scripts do; the other two, `/.Trashes/._501` on

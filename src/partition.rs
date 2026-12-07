@@ -455,6 +455,79 @@ pub enum SectorZero {
         filesystem: Filesystem,
         used_entries: usize,
     },
+    /// A table listing no partition, whose sector 0 carries a sign of a
+    /// volume boot record that no filesystem identifies. It may be a table
+    /// listing nothing or a damaged boot record, and neither is assumed, so
+    /// nothing is read (`ADR-0027` Decision A).
+    NotDecided { sign: BootRecordSign },
+}
+
+/// `ADR-0027` section 2: the offset of a jump instruction.
+const JUMP_OFFSET: usize = 0;
+/// `ADR-0027` section 2: the offset of the 16-bit bytes-per-sector field.
+const SECTOR_SIZE_OFFSET: usize = 11;
+/// `ADR-0027` section 2: the sector sizes a boot record's field may hold.
+const SECTOR_SIZES: [u16; 4] = [512, 1024, 2048, 4096];
+/// `ADR-0027` section 2: where a boot record names its file system (exFAT
+/// and NTFS at 3, FAT12 and FAT16 at 0x36, FAT32 at 0x52), in the order the
+/// signs are looked for.
+const NAME_OFFSETS: [usize; 3] = [3, 0x36, 0x52];
+/// `ADR-0027` section 2: the names, as the report prints them and as bytes:
+/// `EXFAT   ` and `NTFS    ` as eight bytes, `FAT` as three.
+const NAMES: [(&str, &[u8]); 3] = [
+    ("EXFAT", b"EXFAT   "),
+    ("NTFS", b"NTFS    "),
+    ("FAT", b"FAT"),
+];
+
+/// What sector 0 carries that a boot record would put there and a partition
+/// table would not (`ADR-0027` section 2). The first one found, in this order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BootRecordSign {
+    /// `0xEB ?? 0x90` or `0xE9` at offset 0.
+    Jump,
+    /// This sector size at offset 11.
+    SectorSize(u16),
+    /// This file system name at this offset.
+    Name { name: &'static str, offset: usize },
+}
+
+impl fmt::Display for BootRecordSign {
+    /// The phrase the report puts after "sector 0 carries" (`ADR-0027`
+    /// Decision B).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BootRecordSign::Jump => write!(f, "a jump instruction at offset {JUMP_OFFSET}"),
+            BootRecordSign::SectorSize(size) => {
+                write!(f, "a sector size of {size} at offset {SECTOR_SIZE_OFFSET}")
+            }
+            // 3 is printed as 3 and 0x36 and 0x52 in hexadecimal, as the ADR writes them.
+            BootRecordSign::Name { name, offset } if *offset < 10 => {
+                write!(f, "the name {name} at offset {offset}")
+            }
+            BootRecordSign::Name { name, offset } => {
+                write!(f, "the name {name} at offset {offset:#x}")
+            }
+        }
+    }
+}
+
+/// The first sign of a boot record in `sector` (at least [`SECTOR_SIZE`]
+/// bytes), in the order of `ADR-0027` section 2.
+fn boot_record_sign(sector: &[u8]) -> Option<BootRecordSign> {
+    if sector[JUMP_OFFSET] == 0xE9 || (sector[JUMP_OFFSET] == 0xEB && sector[2] == 0x90) {
+        return Some(BootRecordSign::Jump);
+    }
+    let size = u16::from_le_bytes([sector[SECTOR_SIZE_OFFSET], sector[SECTOR_SIZE_OFFSET + 1]]);
+    if SECTOR_SIZES.contains(&size) {
+        return Some(BootRecordSign::SectorSize(size));
+    }
+    NAME_OFFSETS.iter().find_map(|&offset| {
+        NAMES
+            .iter()
+            .find(|(_, bytes)| sector[offset..].starts_with(bytes))
+            .map(|&(name, _)| BootRecordSign::Name { name, offset })
+    })
 }
 
 /// Classifies the first sector of an image.
@@ -462,8 +535,10 @@ pub enum SectorZero {
 /// Performs no I/O. In order: no signature, a table (the existing path); a
 /// boot indicator other than 0x00 or 0x80, not a table; a sector that
 /// identifies as a volume boot record is a volume when no entry is used and
-/// ambiguous otherwise; anything else is a table. An entry is used when its
-/// type and its sector count are both non-zero.
+/// ambiguous otherwise; anything else is a table, except that a table with
+/// no entry used whose sector 0 carries a sign of a boot record is not
+/// decided (`ADR-0027`). An entry is used when its type and its sector count
+/// are both non-zero.
 pub fn classify_sector_zero(sector: &[u8]) -> SectorZero {
     if sector.len() < SECTOR_SIZE || sector[SIGNATURE_OFFSET..SIGNATURE_OFFSET + 2] != SIGNATURE {
         return SectorZero::Table;
@@ -501,12 +576,17 @@ pub fn classify_sector_zero(sector: &[u8]) -> SectorZero {
         return boot_record.map_or(SectorZero::Neither, SectorZero::VolumeBootRecord);
     }
 
-    let Some(filesystem) = boot_record else {
-        return SectorZero::Table;
-    };
     let used_entries = entries()
         .filter(|e| e[4] != TYPE_UNUSED && e[12..16] != [0; 4])
         .count();
+    let Some(filesystem) = boot_record else {
+        // `ADR-0027` Decision A: an empty table over a sign of a boot record
+        // may be a damaged volume, so it is not called covered.
+        return match boot_record_sign(sector).filter(|_| used_entries == 0) {
+            Some(sign) => SectorZero::NotDecided { sign },
+            None => SectorZero::Table,
+        };
+    };
     if used_entries == 0 {
         SectorZero::VolumeBootRecord(filesystem)
     } else {
@@ -794,6 +874,153 @@ mod tests {
     #[test]
     fn all_zero_entries_and_no_boot_record_is_a_table() {
         assert_eq!(classify_sector_zero(&blank_sector()), SectorZero::Table);
+    }
+
+    // `ADR-0027`: an empty table that carries a sign of a boot record that
+    // no filesystem identifies is not decided, one sign at a time.
+
+    #[test]
+    fn an_empty_table_with_a_grub_style_jump_is_not_decided() {
+        let mut s = blank_sector();
+        s[..3].copy_from_slice(&[0xEB, 0x63, 0x90]);
+        assert_eq!(
+            classify_sector_zero(&s),
+            SectorZero::NotDecided {
+                sign: BootRecordSign::Jump
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_table_with_the_long_jump_form_is_not_decided() {
+        let mut s = blank_sector();
+        s[0] = 0xE9;
+        assert_eq!(
+            classify_sector_zero(&s),
+            SectorZero::NotDecided {
+                sign: BootRecordSign::Jump
+            }
+        );
+    }
+
+    #[test]
+    fn a_short_jump_not_followed_by_a_nop_is_no_sign() {
+        let mut s = blank_sector();
+        s[..3].copy_from_slice(&[0xEB, 0x63, 0x00]);
+        assert_eq!(classify_sector_zero(&s), SectorZero::Table);
+    }
+
+    #[test]
+    fn an_empty_table_with_a_sector_size_at_offset_11_is_not_decided() {
+        for size in [512u16, 1024, 2048, 4096] {
+            let mut s = blank_sector();
+            s[11..13].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(
+                classify_sector_zero(&s),
+                SectorZero::NotDecided {
+                    sign: BootRecordSign::SectorSize(size)
+                },
+                "{size}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_sector_size_at_offset_11_is_no_sign() {
+        for value in [513u16, 256, 8192] {
+            let mut s = blank_sector();
+            s[11..13].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(classify_sector_zero(&s), SectorZero::Table, "{value}");
+        }
+    }
+
+    #[test]
+    fn an_empty_table_with_a_filesystem_name_at_its_offset_is_not_decided() {
+        for (offset, written, name) in [
+            (3usize, &b"EXFAT   "[..], "EXFAT"),
+            (0x36, &b"NTFS    "[..], "NTFS"),
+            (0x52, &b"FAT"[..], "FAT"),
+        ] {
+            let mut s = blank_sector();
+            s[offset..offset + written.len()].copy_from_slice(written);
+            assert_eq!(
+                classify_sector_zero(&s),
+                SectorZero::NotDecided {
+                    sign: BootRecordSign::Name { name, offset }
+                },
+                "{name} at {offset:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_at_an_offset_that_is_not_one_of_the_three_is_no_sign() {
+        let mut s = blank_sector();
+        s[0x40..0x48].copy_from_slice(b"NTFS    ");
+        assert_eq!(classify_sector_zero(&s), SectorZero::Table);
+    }
+
+    #[test]
+    fn an_empty_table_whose_code_carries_no_sign_is_a_table() {
+        // The start of a common MBR loader (`xor ax, ax`), with nothing at
+        // offsets 11, 3, 0x36 or 0x52.
+        let mut s = blank_sector();
+        s[..2].copy_from_slice(&[0x33, 0xC0]);
+        assert_eq!(classify_sector_zero(&s), SectorZero::Table);
+    }
+
+    #[test]
+    fn the_first_sign_in_the_order_of_the_adr_is_the_one_reported() {
+        // (A name at offset 3 with a valid-looking sector would identify as a
+        // boot record, so the order is shown on the signs that do not.)
+        let mut s = blank_sector();
+        s[0] = 0xE9;
+        s[11..13].copy_from_slice(&512u16.to_le_bytes());
+        s[0x36..0x3A].copy_from_slice(b"NTFS");
+        s[0x52..0x55].copy_from_slice(b"FAT");
+        assert_eq!(
+            classify_sector_zero(&s),
+            SectorZero::NotDecided {
+                sign: BootRecordSign::Jump
+            }
+        );
+        s[0] = 0;
+        assert_eq!(
+            classify_sector_zero(&s),
+            SectorZero::NotDecided {
+                sign: BootRecordSign::SectorSize(512)
+            }
+        );
+        s[11..13].fill(0);
+        s[0x36..0x3E].copy_from_slice(b"NTFS    ");
+        assert_eq!(
+            classify_sector_zero(&s),
+            SectorZero::NotDecided {
+                sign: BootRecordSign::Name {
+                    name: "NTFS",
+                    offset: 0x36
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn a_sign_is_reported_in_the_words_of_the_adr() {
+        assert_eq!(
+            BootRecordSign::Jump.to_string(),
+            "a jump instruction at offset 0"
+        );
+        assert_eq!(
+            BootRecordSign::SectorSize(512).to_string(),
+            "a sector size of 512 at offset 11"
+        );
+        for (name, offset, text) in [
+            ("EXFAT", 3, "the name EXFAT at offset 3"),
+            ("NTFS", 0x36, "the name NTFS at offset 0x36"),
+            ("FAT", 0x52, "the name FAT at offset 0x52"),
+        ] {
+            assert_eq!(BootRecordSign::Name { name, offset }.to_string(), text);
+        }
     }
 
     #[test]

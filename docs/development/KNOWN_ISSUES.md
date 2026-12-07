@@ -566,6 +566,13 @@ reports `coverage none`. That case is not measured on any public image.
 A FAT12, FAT16 or NTFS volume at sector 0 is identified and not
 analysed, as it is in a partition.
 
+Where sector 0 lists no partition and carries a sign of a boot record
+that no filesystem identifies, the run fails closed in the same way
+(`ADR-0027`): a volume whose boot sector is damaged is not called
+covered. The same holds for a disk whose boot code begins with a jump,
+as GRUB's does, and lists no partition, though it may be exactly an
+empty table. No such disk was measured.
+
 Found running the images published with Nordvik and Axelsson's study
 (2026-10-29).
 

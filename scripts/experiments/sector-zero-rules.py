@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""How four rules classify sector 0 of each image: partition table, or the
+"""sector-zero-rules.py, for ADR-0024 and ADR-0027.
+
+How four rules classify sector 0 of each image: partition table, or the
 boot record of a volume written at sector 0 with no partition table.
 
 Usage: sector-zero-rules.py IMAGE...   one TSV row per image, then a
@@ -23,6 +25,19 @@ Rules, as their sources state them (read 2026-11-21):
   decided  ADR-0024: blkid's order, with a boot record found after a bad
            boot indicator taken as a volume, and a boot record beside a
            used entry taken as ambiguous.
+
+Three candidate rules added for ADR-0027, each applied only where `decided`
+says TABLE and no entry is used (an "empty table"); elsewhere each equals
+`decided`. An empty table stands unless the rule says otherwise, in which
+case the answer is `not-decided`:
+  zero440   bytes 0 to 439 of sector 0 are not all zero.
+  sigOR     any of: a jump (0xEB ?? 0x90, or 0xE9); bytes per sector at
+            offset 11 in 512, 1024, 2048, 4096; the text "EXFAT   ",
+            "NTFS    " or "FAT" at offset 3, 0x36 or 0x52 (each text at
+            each offset).
+  jumpOnly  a jump, as above.
+The first thirteen columns and the first four summary lines are those of the
+original script, byte for byte; the new columns and lines follow.
 """
 import struct
 import sys
@@ -46,14 +61,20 @@ def facts(path):
            and reserved > 0 and fats in (1, 2) and media in FAT_MEDIA)
     exfat = s[3:11] == b'EXFAT   '
     ntfs = s[3:11] == b'NTFS    '
-    return dict(sig=sig, boot=[e[0] for e in entries], types=[e[4] for e in entries],
+    code = s[:440]
+    jump_any = len(s) > 2 and (s[0] == 0xE9 or (s[0] == 0xEB and s[2] == 0x90))
+    texts = (b'EXFAT   ', b'NTFS    ', b'FAT')
+    text = any(s[o:o + len(w)] == w for o in (3, 0x36, 0x52) for w in texts)
+    sig_or = jump_any or bps in (512, 1024, 2048, 4096) or text
+    return dict(sig=sig, nonzero440=any(code), jump_any=jump_any, sig_or=sig_or, boot=[e[0] for e in entries], types=[e[4] for e in entries],
                 used=used, fat=fat, exfat=exfat, ntfs=ntfs, oem=s[3:11],
                 reserved=reserved, fats=fats, media=media)
 
 
 def rules(x):
     if not x['sig']:
-        return dict(kernel='no-sig', blkid='no-sig', tsk='no-sig', decided='no-sig')
+        return dict(kernel='no-sig', blkid='no-sig', tsk='no-sig', decided='no-sig',
+                    zero440='no-sig', sigOR='no-sig', jumpOnly='no-sig')
     bad = any(b not in (0, 0x80) for b in x['boot'])
     record = x['fat'] or x['exfat'] or x['ntfs']
     if bad:
@@ -66,11 +87,17 @@ def rules(x):
         decided = ('ambiguous' if x['used'] else 'VOLUME') if record else 'TABLE'
     o = x['oem']
     tsk = 'VOLUME' if (o[:5] in (b'MSDOS', b'MSWIN') or o[:4] == b'NTFS' or o[:3] == b'FAT') else 'TABLE'
-    return dict(kernel=kernel, blkid=blkid, tsk=tsk, decided=decided)
+    empty = decided == 'TABLE' and x['used'] == 0
+    extra = dict(zero440='not-decided' if (empty and x['nonzero440']) else decided,
+                 sigOR='not-decided' if (empty and x['sig_or']) else decided,
+                 jumpOnly='not-decided' if (empty and x['jump_any']) else decided)
+    return dict(kernel=kernel, blkid=blkid, tsk=tsk, decided=decided, **extra)
 
 
 def main(paths):
-    cols = ['kernel', 'blkid', 'tsk', 'decided']
+    old = ['kernel', 'blkid', 'tsk', 'decided']
+    new = ['zero440', 'sigOR', 'jumpOnly']
+    cols = old + new
     print('image\tsig\tboot_ind\ttypes\tused\tfat\texfat\tntfs\toem\t' + '\t'.join(cols))
     tally = {c: {} for c in cols}
     for p in paths:

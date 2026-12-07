@@ -33,6 +33,13 @@ history.
   Library API: `Event::RunNotCollected` and `Assessment::RunNotCollected`
   are new variants.
 
+### Fixed
+
+- A volume at sector 0 whose boot sector is damaged was reported as an empty
+  partition table, covered completely, with no volume analysed and exit
+  status 0. Sector 0 is now reported not decided when it lists no partition
+  and carries a sign of a boot record, and nothing is analysed (`ADR-0027`).
+
 ## 0.3.0 - 2026-12-01
 
 ### Added

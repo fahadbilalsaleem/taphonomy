@@ -242,3 +242,45 @@ fn a_sector_zero_that_is_a_boot_record_and_lists_a_partition_analyses_nothing() 
     assert!(out.contains("  sector 0 not analysed      1\n"), "{out}");
     assert!(!out.contains("whole image"), "{out}");
 }
+
+/// Sector 0 of the FAT32 fixture with `damage` applied: a boot record
+/// `identify` refuses, over a table listing no partition (`ADR-0027`).
+fn damaged_fat32_sector_zero(damage: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let image = fs::read(fixture("fat32-no-partition-table.img")).expect("reading the fixture");
+    let mut sector = image[..512].to_vec();
+    damage(&mut sector);
+    sector
+}
+
+#[test]
+fn a_fat32_boot_sector_with_no_fats_is_not_decided_not_an_empty_table() {
+    // Offset 16 is `BPB_NumFATs`; 0 makes `identify` refuse the sector.
+    let sector = damaged_fat32_sector_zero(|s| s[16] = 0);
+
+    let (output, out) = run_on_sector_zero("damaged-fats", &sector);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(
+            "partition table  ambiguous: no partition listed, and sector 0 carries a jump instruction at offset 0 that no filesystem identifies; not analysed\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("coverage     none\n"), "{out}");
+    assert!(out.contains("  sector 0 not analysed      1\n"), "{out}");
+    assert!(!out.contains("coverage     complete"), "{out}");
+}
+
+#[test]
+fn a_fat32_boot_sector_with_no_jump_is_not_decided_by_its_sector_size() {
+    let sector = damaged_fat32_sector_zero(|s| s[0] = 0);
+
+    let (output, out) = run_on_sector_zero("damaged-jump", &sector);
+    assert_eq!(output.status.code(), Some(3), "{out}");
+    assert!(
+        out.contains(
+            "partition table  ambiguous: no partition listed, and sector 0 carries a sector size of 512 at offset 11 that no filesystem identifies; not analysed\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("coverage     none\n"), "{out}");
+}

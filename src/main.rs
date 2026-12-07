@@ -493,6 +493,10 @@ impl Sink for StdoutSink<'_> {
                 self.out,
                 "partition table  ambiguous: volume boot record at sector 0 ({filesystem}), used entries {used_entries}; not analysed"
             ),
+            Event::SectorZeroNotDecided { sign } => say!(
+                self.out,
+                "partition table  ambiguous: no partition listed, and sector 0 carries {sign} that no filesystem identifies; not analysed"
+            ),
             Event::WholeImageUnread(error) => say_err!("error: whole image: {error}"),
             Event::ExFatIdentifiedFromBackup {
                 partition,

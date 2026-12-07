@@ -11,6 +11,7 @@
 * **Related:** `ADR-0005`; `ADR-0014` Appendix B.10; `ADR-0018` and its
   Appendix A; `ADR-0019` section 3; `ADR-0022`; EXP-0011;
   `KNOWN_ISSUES.md`
+* **Amended by:** `ADR-0027` (Decision E)
 
 ---
 

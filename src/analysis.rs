@@ -45,7 +45,7 @@ use crate::filesystem::{
 use crate::gpt::{self, ARRAY_BOUND, Entry as GptEntry, HeaderUsed, NotAnalysed as GptNotAnalysed};
 use crate::hash::Sha256Digest;
 use crate::partition::{
-    Anomaly, MbrPartition, ParseError, PartitionTable, SECTOR_SIZE, SectorZero,
+    Anomaly, BootRecordSign, MbrPartition, ParseError, PartitionTable, SECTOR_SIZE, SectorZero,
     classify_sector_zero, parse_mbr,
 };
 use crate::validation::{Outcome, Validation, validate};
@@ -188,6 +188,11 @@ pub enum Event<'a> {
         filesystem: Filesystem,
         used_entries: usize,
     },
+
+    /// Sector 0 is a table listing no partition but carries `sign` of a
+    /// boot record that no filesystem identifies. Nothing is analysed
+    /// (`ADR-0027`).
+    SectorZeroNotDecided { sign: BootRecordSign },
 
     /// A whole-image volume's boot region could not be read: the
     /// whole-image counterpart of [`Event::PartitionUnread`].
@@ -1139,6 +1144,11 @@ pub fn run<R: EvidenceReader>(
                         filesystem,
                         used_entries,
                     });
+                    counts.sector_zero_not_analysed += 1;
+                    return counts;
+                }
+                SectorZero::NotDecided { sign } => {
+                    sink.record(Event::SectorZeroNotDecided { sign });
                     counts.sector_zero_not_analysed += 1;
                     return counts;
                 }
