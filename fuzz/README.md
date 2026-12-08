@@ -19,8 +19,10 @@ crate does not analyse them) and the CLI's rendering in `src/main.rs`.
 
     scripts/fuzz-seeds.sh fixtures/partition SEEDS [MADE]
 
-One seed for each fixture except the two `fat32-fragmented-*` (about 66 MB
-each, over the 131,072-byte input limit). `MADE`, the six volumes written
+One seed for each fixture except four whose seed is over the 131,072-byte
+input limit: the two `fat32-fragmented-*` (about 66 MB each),
+`fat12-boundary.img` (about 4 MB) and `fat16-root-full.img` (135,197
+bytes). `MADE`, the six volumes written
 by `scripts/experiments/exp-0011-claims-images.sh`, adds each bare and
 wrapped in an MBR (`scripts/experiments/mbr-wrap-sparse.py`), since the analysis reads a
 volume only inside a partition table. `SEEDS` must not exist.
