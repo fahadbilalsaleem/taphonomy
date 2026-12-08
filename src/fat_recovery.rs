@@ -1,4 +1,4 @@
-//! Recovery of a deleted file's data from a FAT32 volume.
+//! Recovery of a deleted file's data from a FAT12, FAT16 or FAT32 volume.
 //!
 //! # What a deleted entry says, and what it does not
 //!
@@ -118,6 +118,14 @@ pub enum Ineligible {
     /// The entry states a size of zero, so there is no content to locate.
     EmptyFile,
 
+    /// A FAT12 or FAT16 entry whose `DIR_FstClusHI` is not zero
+    /// (`ADR-0028` Decision G). The specification says it is always zero
+    /// there, so the cluster the data began at cannot be told.
+    HighWordNotZero {
+        /// The high word as stored.
+        high: u16,
+    },
+
     /// The entry names cluster 0 or 1, which the specification reserves.
     ///
     /// Cluster 0 is also what a live entry holds for an empty file, and
@@ -151,6 +159,11 @@ impl fmt::Display for Ineligible {
                 write!(f, "attribute {attr:#04x} describes no defined entry")
             }
             Ineligible::EmptyFile => f.write_str("size is zero, no content to locate"),
+            Ineligible::HighWordNotZero { high } => write!(
+                f,
+                "DIR_FstClusHI is {high:#06x}, which FAT12 and FAT16 do not use, \
+                 so the cluster its data began at cannot be told"
+            ),
             Ineligible::ReservedFirstCluster { cluster } => {
                 write!(f, "first cluster {cluster} is reserved")
             }
@@ -208,7 +221,7 @@ enum Eligibility {
 fn eligibility(entry: &Entry, listing: Listing, boot: &FatBootSector) -> Option<Eligibility> {
     let refuse = |reason| Some(Eligibility::Refused(reason));
 
-    let (directory, first_cluster, file_size) = match (&entry.kind, listing) {
+    let (directory, first_cluster, fst_clus_hi, file_size) = match (&entry.kind, listing) {
         (EntryKind::Deleted { was }, _) => match was {
             DeletedKind::LongName { .. } => return refuse(Ineligible::LongNameComponent),
             DeletedKind::VolumeLabel { .. } => return refuse(Ineligible::VolumeLabel),
@@ -218,19 +231,21 @@ fn eligibility(entry: &Entry, listing: Listing, boot: &FatBootSector) -> Option<
             DeletedKind::ShortName {
                 directory,
                 first_cluster,
+                fst_clus_hi,
                 file_size,
                 ..
-            } => (*directory, *first_cluster, *file_size),
+            } => (*directory, *first_cluster, *fst_clus_hi, *file_size),
         },
         (
             EntryKind::ShortName {
                 directory: false,
                 first_cluster,
+                fst_clus_hi,
                 file_size,
                 ..
             },
             Listing::Orphaned,
-        ) => (false, *first_cluster, *file_size),
+        ) => (false, *first_cluster, *fst_clus_hi, *file_size),
         _ => return None,
     };
 
@@ -240,6 +255,16 @@ fn eligibility(entry: &Entry, listing: Listing, boot: &FatBootSector) -> Option<
 
     if file_size == 0 {
         return refuse(Ineligible::EmptyFile);
+    }
+
+    // `ADR-0028` Decision G. On FAT12 and FAT16 the high word is always zero
+    // and `first_cluster` is the low word alone; where it is not zero, which
+    // cluster the data began at cannot be told, and the first-cluster test
+    // is the whole of the evidence for a deleted file. Refused before any
+    // run is computed, so no claim is collected and no FAT entry is read.
+    // Always zero on FAT32, whose `first_cluster` holds both words.
+    if fst_clus_hi != 0 {
+        return refuse(Ineligible::HighWordNotZero { high: fst_clus_hi });
     }
 
     if first_cluster < FIRST_DATA_CLUSTER {
@@ -275,24 +300,6 @@ fn eligibility(entry: &Entry, listing: Listing, boot: &FatBootSector) -> Option<
         file_size,
         slack_bytes,
     }))
-}
-
-/// Why an entry's fields locate no content, where they do not.
-///
-/// `None` where the entry is not asked about or implies a run. Reads no
-/// evidence, as [`eligibility`] reads none: `ADR-0028` stage 2 uses it for
-/// FAT12 and FAT16 volumes, whose entries are listed and not assessed, so
-/// that an entry FAT32 would report as having no content is reported so
-/// there too.
-pub(crate) fn ineligible(
-    entry: &Entry,
-    listing: Listing,
-    boot: &FatBootSector,
-) -> Option<Ineligible> {
-    match eligibility(entry, listing, boot) {
-        Some(Eligibility::Refused(reason)) => Some(reason),
-        Some(Eligibility::Run(_)) | None => None,
-    }
 }
 
 /// The run an entry implies, whatever the FAT says of it.
@@ -754,6 +761,7 @@ mod tests {
             surviving_name: [b'X'; NAME_LEN - 1],
             directory: false,
             first_cluster,
+            fst_clus_hi: 0,
             file_size,
             nt_res: 0,
         })
@@ -804,6 +812,7 @@ mod tests {
                 raw_name: [b'K'; NAME_LEN],
                 directory: false,
                 first_cluster: 7,
+                fst_clus_hi: 0,
                 file_size: 30,
                 nt_res: 0,
             },
@@ -826,6 +835,7 @@ mod tests {
                 raw_name: *b"IMG_0001JPG",
                 directory,
                 first_cluster: 5,
+                fst_clus_hi: 0,
                 file_size,
                 nt_res: 0,
             },
@@ -905,6 +915,7 @@ mod tests {
             surviving_name: [b'X'; NAME_LEN - 1],
             directory: true,
             first_cluster: 5,
+            fst_clus_hi: 0,
             file_size: 0,
             nt_res: 0,
         });
@@ -1185,6 +1196,7 @@ mod tests {
             surviving_name: [b'X'; NAME_LEN - 1],
             directory: true,
             first_cluster: 5,
+            fst_clus_hi: 0,
             file_size: 0,
             nt_res: 0,
         });

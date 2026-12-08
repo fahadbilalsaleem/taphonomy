@@ -12,8 +12,9 @@ here is part of the release binary; this directory has its own
   volume.
 
 The input format and the checksum-resealing mutator are in
-`fuzz_targets/sparse.rs`. Not covered: FAT12 and FAT16, GPT and NTFS (the
-crate does not analyse them) and the CLI's rendering in `src/main.rs`.
+`fuzz_targets/sparse.rs`. Not covered: GPT and NTFS (the crate does not
+analyse them) and the CLI's rendering in `src/main.rs`. FAT12 and FAT16
+volumes are reached by `analyse_image` through its seeds (`ADR-0028`).
 
 ## Seeds
 

@@ -75,8 +75,10 @@ the run its entry implies is half another, still-existing file; Taphonomy
 refused it where The Sleuth Kit's rule for passing over allocated clusters
 happened to reach the right one. Across the three images Taphonomy reached
 four of the fifteen deleted files and refused that one. The other ten sit
-on the FAT12 and FAT16 partitions each image carries, which it now lists
-and does not yet recover from.
+on the FAT12 and FAT16 partitions each image carries. With FAT12 and FAT16
+read (`ADR-0028`), Taphonomy recovers eight of the ten, each equal to NIST's
+content by sha256, and refuses the two fragmented `dfr-02` files The
+Sleuth Kit recovers; none is wrong.
 
 For exFAT, `scripts/experiments/m15-acceptance.sh` runs Taphonomy with
 `--recover` on NIST's eleven MBR exFAT deleted-file-recovery images and
@@ -160,11 +162,8 @@ about the evidence and also exits 0.
 
 Taphonomy is early, and deliberately narrow.
 
-* FAT32 and exFAT are analysed and recovered from. FAT12 and FAT16 are
-  read and listed, and their deleted files are not yet assessed or
-  recovered: each is reported as not assessed and the run's coverage is
-  never complete for such a volume. NTFS and TexFAT are identified and
-  reported as unsupported.
+* FAT12, FAT16, FAT32 and exFAT are analysed and recovered from. NTFS and
+  TexFAT are identified and reported as unsupported.
 * It reads disk images, not physical devices, and only MBR and GPT
   partition tables with 512-byte sectors. A volume with no partition table
   is read when sector 0 is a FAT12, FAT16, FAT32 or exFAT boot record that
@@ -236,12 +235,10 @@ research in [RESEARCH_LOG.md](docs/development/RESEARCH_LOG.md); changes in
 
 Not yet implemented, in this order:
 
-1. FAT12 and FAT16, where ten of the fifteen deleted files in EXP-0008
-   were out of reach.
-2. Long file names.
+1. Long file names.
 
-Each has, or will get, its own decision record, with the measurements it
-must meet, before any code.
+It will get its own decision record, with the measurements it must meet,
+before any code.
 
 ## Contributing
 

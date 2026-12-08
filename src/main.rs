@@ -580,18 +580,6 @@ impl Sink for StdoutSink<'_> {
                     entry_position(entry)
                 );
             }
-            Event::Fat1216NotAssessed {
-                listing,
-                part,
-                entry,
-            } => {
-                self.head_content(listing, part);
-                say!(
-                    self.out,
-                    "        {:<9} NOT ASSESSED: FAT12/16 recovery is not implemented",
-                    entry_position(entry)
-                );
-            }
             Event::Ineligible {
                 listing,
                 part,
@@ -1382,7 +1370,7 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     print_gap(
         out,
         "entries not assessed",
-        counts.not_assessed() + counts.fat1216_not_assessed() + counts.exfat_not_assessed(),
+        counts.not_assessed() + counts.exfat_not_assessed(),
     );
     print_gap(
         out,
@@ -1466,7 +1454,7 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     );
     push_part(
         &mut unrecovered,
-        counts.not_assessed() + counts.fat1216_not_assessed() + counts.exfat_not_assessed(),
+        counts.not_assessed() + counts.exfat_not_assessed(),
         "not assessed",
     );
     push_part(
@@ -1488,6 +1476,11 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
         &mut unrecovered,
         counts.run_out_of_range(),
         "run out of range",
+    );
+    push_part(
+        &mut unrecovered,
+        counts.high_word_not_zero(),
+        "high word not zero",
     );
 
     if !unrecovered.is_empty() {

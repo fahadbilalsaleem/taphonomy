@@ -1,5 +1,5 @@
-//! FAT12 and FAT16 volumes are analysed and listed, and no deleted file of
-//! one is assessed (`ADR-0028`, stage 2).
+//! FAT12 and FAT16 volumes are analysed and listed (`ADR-0028`, stage 2);
+//! their deleted files' assessment and recovery is `fat1216_recovery.rs`.
 //!
 //! Each fixture has a truth table the generator wrote
 //! (`scripts/generate-fixtures.sh`, fixtures 31 to 36): every entry it
@@ -15,10 +15,10 @@
 //! `./scripts/generate-fixtures.sh` first.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use taphonomy::EvidenceFile;
-use taphonomy::analysis::{self, Coverage, Event, Options, Reached, RunCounts, Sink};
+use taphonomy::analysis::{self, Event, Options, Reached, RunCounts, Sink};
 use taphonomy::fat_directory::{DeletedKind, EntryKind, Place, RootRegion};
 
 /// The truth table of the three fixtures of the basic layout: `fat12-deleted`,
@@ -120,17 +120,12 @@ struct Recording {
     regions: Vec<RootRegion>,
     /// Whether the root listing was a fixed region (no cluster chain).
     root_chain_lengths: Vec<usize>,
-    /// `(place, slot)` of every deleted entry reported as not assessed.
-    not_assessed: Vec<(Place, usize)>,
-    /// Whether any event other than a listing said something about a run:
-    /// an assessment, a refusal or an extraction.
-    assessed_a_run: bool,
 }
 
 impl Sink for Recording {
     fn record(&mut self, event: Event<'_>) {
-        match event {
-            Event::Directory { reached, directory } => {
+        if let Event::Directory { reached, directory } = event {
+            {
                 if matches!(reached, Reached::Root) {
                     self.root_chain_lengths.push(directory.clusters.len());
                 }
@@ -172,16 +167,6 @@ impl Sink for Recording {
                     });
                 }
             }
-            Event::Fat1216NotAssessed { entry, .. } => {
-                self.not_assessed.push((entry.place, entry.slot));
-            }
-            Event::Recoverable { .. }
-            | Event::RunBroken { .. }
-            | Event::SharedRun { .. }
-            | Event::ClaimsBoundReached { .. }
-            | Event::RunNotCollected { .. }
-            | Event::Extracted { .. } => self.assessed_a_run = true,
-            _ => {}
         }
     }
 }
@@ -242,8 +227,7 @@ fn rows(truth: &str) -> Vec<Row<'_>> {
 
 /// Asserts that the listing holds exactly the entries `truth` lists as live
 /// or deleted, each at the place and slot `places` gives, with the state,
-/// first cluster and size the truth gives; and that the number of deleted
-/// entries the volume's run did not assess equals the deleted files.
+/// first cluster and size the truth gives.
 fn assert_listing(
     name: &str,
     truth: &str,
@@ -252,7 +236,6 @@ fn assert_listing(
     let (counts, sink) = analyse(name);
     let rows = rows(truth);
     let mut accounted = 0;
-    let mut deleted_files = Vec::new();
 
     for row in &rows {
         if row.state == "replaced" {
@@ -289,9 +272,6 @@ fn assert_listing(
             row.path
         );
         accounted += 1;
-        if row.state == "deleted" && !row.directory {
-            deleted_files.push((place, slot));
-        }
     }
 
     assert_eq!(
@@ -301,21 +281,12 @@ fn assert_listing(
         sink.found
     );
 
-    // The gap: every deleted file is reported as not assessed, and counted.
-    deleted_files.sort();
-    let mut reported = sink.not_assessed.clone();
-    reported.sort();
-    assert_eq!(
-        reported, deleted_files,
-        "{name}: deleted files not assessed"
-    );
-    assert_eq!(counts.fat1216_not_assessed(), deleted_files.len(), "{name}");
     (counts, sink)
 }
 
-/// The guard that matters: a volume with a deleted file never reports
-/// complete coverage, and no run was assessed, refused or read.
-fn assert_not_complete(name: &str, counts: &RunCounts, sink: &Recording) {
+/// The volume was analysed: not an unsupported filesystem, its boot sector
+/// accepted and its root read.
+fn assert_analysed(name: &str, counts: &RunCounts) {
     assert_eq!(counts.volumes_analysed(), 1, "{name}");
     assert_eq!(
         counts.unsupported(),
@@ -324,16 +295,13 @@ fn assert_not_complete(name: &str, counts: &RunCounts, sink: &Recording) {
     );
     assert_eq!(counts.boot_rejected(), 0, "{name}");
     assert_eq!(counts.root_unread(), 0, "{name}");
-    assert_eq!(counts.coverage(), Coverage::Incomplete, "{name}");
-    assert!(!sink.assessed_a_run, "{name}: a run was assessed");
-    assert_eq!(counts.free_runs(), 0, "{name}");
 }
 
 #[test]
 fn a_fat12_volume_lists_its_root_and_subdirectory() {
     let name = "fat12-deleted.img";
     let (counts, sink) = assert_listing(name, BASIC_TRUTH, BASIC_PLACES);
-    assert_not_complete(name, &counts, &sink);
+    assert_analysed(name, &counts);
     assert_eq!(sink.regions.len(), 1);
     // The root listing had no chain: a fixed region, 32 sectors after the
     // two 12-sector FATs and four reserved sectors, 512 entries.
@@ -352,26 +320,26 @@ fn a_fat12_volume_lists_its_root_and_subdirectory() {
 fn a_fat16_volume_lists_the_same_layout() {
     let name = "fat16-deleted.img";
     let (counts, sink) = assert_listing(name, BASIC_TRUTH, BASIC_PLACES);
-    assert_not_complete(name, &counts, &sink);
+    assert_analysed(name, &counts);
     assert_eq!(sink.root_chain_lengths, [0]);
 }
 
 #[test]
 fn a_fat12_volume_at_sector_zero_is_listed_like_one_in_a_partition() {
     let name = "fat12-at-sector-0.img";
-    let (counts, sink) = assert_listing(name, BASIC_TRUTH, BASIC_PLACES);
-    assert_not_complete(name, &counts, &sink);
+    let (counts, _) = assert_listing(name, BASIC_TRUTH, BASIC_PLACES);
+    assert_analysed(name, &counts);
 }
 
 /// `D.TXT`'s entry is in `B.TXT`'s old slot and names cluster 4; the volume
 /// still has `C.TXT` live at cluster 5, so the run `D.TXT` implies (4 to 6)
-/// is wrong. Stage 2 says nothing about the run: it lists the entry and
-/// reports it not assessed.
+/// is wrong. The listing holds the entry; what became of its run is
+/// `fat1216_recovery.rs`'s.
 #[test]
-fn a_deleted_fat12_file_that_was_fragmented_is_listed_and_not_assessed() {
+fn a_deleted_fat12_file_that_was_fragmented_is_listed() {
     let name = "fat12-fragmented-deleted.img";
-    let (counts, sink) = assert_listing(name, FRAGMENTED_TRUTH, FRAGMENTED_PLACES);
-    assert_not_complete(name, &counts, &sink);
+    let (counts, _) = assert_listing(name, FRAGMENTED_TRUTH, FRAGMENTED_PLACES);
+    assert_analysed(name, &counts);
 }
 
 /// The root holds sixty-four entries and no terminator: a reader that waited
@@ -387,7 +355,7 @@ fn a_full_fat16_root_is_read_to_the_end_of_its_region() {
         .map(|(p, pl, s)| (p.as_str(), *pl, *s))
         .collect();
     let (counts, sink) = assert_listing(name, &truth, &borrowed);
-    assert_not_complete(name, &counts, &sink);
+    assert_analysed(name, &counts);
     assert_eq!(sink.found.len(), 64);
     assert!(
         sink.found
@@ -402,42 +370,8 @@ fn a_full_fat16_root_is_read_to_the_end_of_its_region() {
 #[test]
 fn the_largest_fat12_volume_is_read_as_fat12() {
     let name = "fat12-boundary.img";
-    let (counts, sink) = assert_listing(name, BOUNDARY_TRUTH, BOUNDARY_PLACES);
-    assert_not_complete(name, &counts, &sink);
-}
-
-/// `--recover` on a FAT12 or FAT16 volume writes nothing: no run is assessed,
-/// so none is extracted (`ADR-0028`: recovery is stage 3).
-#[test]
-fn recover_writes_nothing_from_a_fat12_or_fat16_volume() {
-    for name in ["fat12-deleted.img", "fat16-deleted.img"] {
-        let dir: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fat1216-{name}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("creating the scratch directory");
-
-        let (counts, sink) = analyse_with(
-            name,
-            Options {
-                recover: true,
-                reference: None,
-                output: Some(&dir),
-            },
-        );
-
-        assert_eq!(counts.fat1216_not_assessed(), 2, "{name}");
-        assert_eq!(
-            counts.artifacts(Options {
-                recover: true,
-                reference: None,
-                output: Some(&dir)
-            }),
-            0,
-            "{name}"
-        );
-        assert!(!sink.assessed_a_run, "{name}");
-        let written: Vec<_> = fs::read_dir(&dir).expect("reading").collect();
-        assert!(written.is_empty(), "{name}: wrote {written:?}");
-    }
+    let (counts, _) = assert_listing(name, BOUNDARY_TRUTH, BOUNDARY_PLACES);
+    assert_analysed(name, &counts);
 }
 
 /// The truth constants above are what the generator writes. Ignored unless

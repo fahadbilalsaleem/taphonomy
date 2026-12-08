@@ -1,4 +1,5 @@
-//! Runs the analysis of an opened FAT32 image and reports it as events.
+//! Runs the analysis of an opened FAT12, FAT16, FAT32 or exFAT image and
+//! reports it as events.
 //!
 //! `ADR-0018`. An interface hashes the evidence and opens it, then hands
 //! this module the image's length and an [`Options`] the operator chose.
@@ -30,12 +31,12 @@ use crate::exfat_recovery::ExFatExtractionError;
 use crate::fat_claims::{Claim, Claims, MAX_CLAIMS, Rival};
 use crate::fat_directory::{
     DeletedDirectory, DeletedDirectoryRefusal, DeletedKind, Directory, DirectoryError, Entry,
-    EntryKind, FatWidth, FirstByte, associate, begins_directory, enumerate_deleted_directory,
+    EntryKind, FirstByte, associate, begins_directory, enumerate_deleted_directory,
     enumerate_directory, enumerate_root, is_dot_entry, recovered_name,
 };
 use crate::fat_recovery::{
     Assessment, ClusterRun, Destination, Extraction, Ineligible, Listing, Output, RecoveryError,
-    assess_claimed, extract, implied_run, ineligible,
+    assess_claimed, extract, implied_run,
 };
 use crate::fat32::{FatBootError, FatBootSector, parse_boot_sector};
 use crate::filesystem::{
@@ -280,16 +281,6 @@ pub enum Event<'a> {
         part: DirectoryPart,
         entry: &'a Entry,
         error: &'a RecoveryError,
-    },
-
-    /// A deleted FAT12 or FAT16 entry whose fields imply a run, which was
-    /// not assessed because recovery from those volumes is not implemented
-    /// (`ADR-0028` stage 2). The entry is listed; nothing is said about its
-    /// content. A coverage gap, so a volume with one is never `complete`.
-    Fat1216NotAssessed {
-        listing: Listing,
-        part: DirectoryPart,
-        entry: &'a Entry,
     },
 
     /// A deleted entry whose fields locate no content.
@@ -624,11 +615,6 @@ pub struct RunCounts {
     /// A deleted entry whose assessment failed.
     not_assessed: usize,
 
-    /// A deleted FAT12 or FAT16 entry that implies a run and was not
-    /// assessed, because recovery from those volumes is not implemented
-    /// (`ADR-0028` stage 2). A gap: the run was not examined.
-    fat1216_not_assessed: usize,
-
     /// A deleted entry whose run was free and whose extraction failed.
     not_extracted: usize,
 
@@ -657,6 +643,11 @@ pub struct RunCounts {
 
     /// A deleted entry whose run would pass the last data cluster.
     run_out_of_range: usize,
+
+    /// A deleted FAT12 or FAT16 entry whose `DIR_FstClusHI` is not zero
+    /// (`ADR-0028` Decision G). Refused and not a gap: the entry was
+    /// examined, as an empty file or a reserved first cluster is.
+    high_word_not_zero: usize,
 
     /// An exFAT entry or entry set that was not used: its checksum was
     /// wrong, it was malformed, or it was not recognised. `ADR-0019`
@@ -826,13 +817,6 @@ impl RunCounts {
         self.not_assessed
     }
 
-    /// A deleted FAT12 or FAT16 entry that implies a run and was not
-    /// assessed, because recovery from those volumes is not implemented.
-    /// Counted in [`RunCounts::coverage`] as a gap.
-    pub const fn fat1216_not_assessed(&self) -> usize {
-        self.fat1216_not_assessed
-    }
-
     /// A deleted entry whose run was free and whose extraction failed.
     pub const fn not_extracted(&self) -> usize {
         self.not_extracted
@@ -866,6 +850,12 @@ impl RunCounts {
     /// A deleted entry whose run would pass the last data cluster.
     pub const fn run_out_of_range(&self) -> usize {
         self.run_out_of_range
+    }
+
+    /// A deleted FAT12 or FAT16 entry refused for a non-zero
+    /// `DIR_FstClusHI`.
+    pub const fn high_word_not_zero(&self) -> usize {
+        self.high_word_not_zero
     }
 
     /// A deleted entry whose implied run was free in the FAT.
@@ -1023,7 +1013,6 @@ impl RunCounts {
             + self.root_unread
             + self.not_decided
             + self.not_assessed
-            + self.fat1216_not_assessed
             + self.not_extracted
             + self.not_delivered
             + self.directories_unread
@@ -1480,7 +1469,7 @@ fn report_volume<R: EvidenceReader>(
     }
 }
 
-/// Reports the root directory of a FAT32 volume.
+/// Reports the root directory of a FAT12, FAT16 or FAT32 volume.
 ///
 /// An enumeration failure is reported and does not stop the other
 /// partitions, for the same reason a read failure does not: hashing already
@@ -2102,6 +2091,7 @@ fn record_ineligible(
         Ineligible::EmptyFile => counts.empty += 1,
         Ineligible::ReservedFirstCluster { .. } => counts.reserved_cluster += 1,
         Ineligible::RunOutOfRange { .. } => counts.run_out_of_range += 1,
+        Ineligible::HighWordNotZero { .. } => counts.high_word_not_zero += 1,
         // A deleted directory is read as a directory, and any gap it leaves
         // is counted where it is read, so that one entry is never two
         // findings. `ADR-0016` Decisions C and D. The rest describe no file:
@@ -2139,35 +2129,11 @@ fn report_recovery<R: EvidenceReader>(
     counts: &mut RunCounts,
     sink: &mut dyn Sink,
 ) {
-    // `ADR-0028` stage 2. A FAT12 or FAT16 volume's entries are listed and
-    // nothing more: no run is assessed, no claim collected, no FAT entry
-    // read for an assessment, and no file written, whatever `--recover` says.
-    // A deleted entry that implies a run is a gap, so the volume cannot be
-    // reported complete (`ADR-0014`, `ADR-0027`). The first walk collects
-    // nothing. Stage 3 replaces this branch with FAT32's assessment.
-    if boot.width != FatWidth::ThirtyTwo {
-        if matches!(pass, Pass::Report(_)) {
-            for entry in entries {
-                if sink.stopped() {
-                    break;
-                }
-                // An entry whose fields locate no content is reported as
-                // FAT32 reports it, from the entry alone: no FAT is read.
-                if let Some(reason) = ineligible(entry, listing, boot) {
-                    record_ineligible(listing, part, entry, reason, counts, sink);
-                } else if implied_run(entry, listing, boot).is_some() {
-                    sink.record(Event::Fat1216NotAssessed {
-                        listing,
-                        part,
-                        entry,
-                    });
-                    counts.fat1216_not_assessed += 1;
-                }
-            }
-        }
-        return;
-    }
-
+    // `ADR-0028` stage 3. A FAT12 or FAT16 volume's deleted entries are
+    // assessed here as a FAT32 volume's are: the first walk collects their
+    // claims (a root-region entry is an owner like any other, `Place::Root`),
+    // and the second assesses each run against the FAT at the volume's width.
+    //
     // `ADR-0026` Decision E. The first walk only collects.
     let claims = match pass {
         Pass::Collect(collected) => {
@@ -2375,6 +2341,7 @@ mod tests {
                             surviving_name: *b"AGITT~1   ",
                             directory: true,
                             first_cluster: 5,
+                            fst_clus_hi: 0,
                             file_size: 0,
                             nt_res: 0,
                         },
@@ -2485,10 +2452,9 @@ mod tests {
         // The eleven kinds of Appendix B.4, the twelfth `ADR-0015` section 9
         // adds, the thirteenth `ADR-0016` Decision D adds, the fourteenth
         // `ADR-0017` Decision D adds, and a partition entry dropped as
-        // malformed, and the deleted FAT12 and FAT16 entries `ADR-0028`
-        // stage 2 lists and does not assess. Five are unreachable from any
-        // fixture, so this is the only place they are exercised.
-        let kinds: [fn(&mut RunCounts); 16] = [
+        // malformed. Five are unreachable from any fixture, so this is the
+        // only place they are exercised.
+        let kinds: [fn(&mut RunCounts); 15] = [
             |counts| counts.table_unread += 1,
             |counts| counts.table_rejected += 1,
             |counts| counts.partitions_anomalous += 1,
@@ -2499,7 +2465,6 @@ mod tests {
             |counts| counts.boot_rejected += 1,
             |counts| counts.root_unread += 1,
             |counts| counts.not_assessed += 1,
-            |counts| counts.fat1216_not_assessed += 1,
             |counts| counts.not_extracted += 1,
             |counts| counts.not_delivered += 1,
             |counts| counts.directories_unread += 1,
@@ -2694,10 +2659,10 @@ mod tests {
     struct Listed {
         /// `(place, slot, reason)` of every entry that locates no content.
         ineligible: Vec<(Place, usize, Ineligible)>,
-        /// `(place, slot)` of every entry reported as not assessed.
-        not_assessed: Vec<(Place, usize)>,
-        /// Whether anything said a run was assessed.
-        assessed_a_run: bool,
+        /// `(place, slot)` of every entry whose run was free and unshared.
+        recoverable: Vec<(Place, usize)>,
+        /// `(place, slot, rival place, rival slot)` of every shared run.
+        shared: Vec<(Place, usize, Place, usize)>,
     }
 
     impl Sink for Listed {
@@ -2706,50 +2671,64 @@ mod tests {
                 Event::Ineligible { entry, reason, .. } => {
                     self.ineligible.push((entry.place, entry.slot, reason))
                 }
-                Event::Fat1216NotAssessed { entry, .. } => {
-                    self.not_assessed.push((entry.place, entry.slot))
+                Event::Recoverable { entry, .. } => {
+                    self.recoverable.push((entry.place, entry.slot))
                 }
-                Event::Recoverable { .. }
-                | Event::RunBroken { .. }
-                | Event::SharedRun { .. }
-                | Event::ClaimsBoundReached { .. }
-                | Event::RunNotCollected { .. } => self.assessed_a_run = true,
+                Event::SharedRun { entry, rival, .. } => {
+                    self.shared
+                        .push((entry.place, entry.slot, rival.place, rival.slot))
+                }
                 _ => {}
             }
         }
     }
 
-    /// `ADR-0028` stage 2 and the review of it. A FAT12 or FAT16 volume's
-    /// entries whose fields locate no content are reported as FAT32 reports
-    /// them, with their own `no content` event and count, and are not gaps;
-    /// only the entry that implies a run is. Built here, as the FAT32 tests
-    /// above build theirs: a root region of four deleted entries and no FAT
-    /// written at all, because nothing may be read from it.
-    #[test]
-    fn a_fat1216_entry_that_locates_no_content_is_reported_and_is_not_a_gap() {
+    /// A FAT12 or FAT16 boot sector and root region for the tests below: the
+    /// geometry of `fat1216_sector`, at LBA 0. Returns the boot sector, its
+    /// extent and the byte offset of the root region and of cluster 2.
+    fn fat1216_volume(fat16: bool) -> (FatBootSector, VolumeExtent, u64, u64) {
         use crate::fat::tests::fat1216_sector;
         use crate::fat32::parse_boot_sector;
 
-        for (fat16, total, first_sector) in [(true, 40_000u32, 81u64), (false, 14_336, 28)] {
-            let extent = VolumeExtent {
-                start_lba: 0,
-                sector_count: total,
-            };
-            let boot = parse_boot_sector(&fat1216_sector(fat16), extent)
-                .expect("the synthetic boot sector is valid");
+        // Reserved sectors, two FATs and 32 sectors of root, worked out by
+        // hand: FAT16 has 1 + 2 * 40 = 81 and FAT12 has 4 + 2 * 12 = 28 before
+        // the root, which holds 512 entries in 32 sectors.
+        let (total, root_sector) = if fat16 {
+            (40_000u32, 81u64)
+        } else {
+            (14_336, 28)
+        };
+        let extent = VolumeExtent {
+            start_lba: 0,
+            sector_count: total,
+        };
+        let boot = parse_boot_sector(&fat1216_sector(fat16), extent)
+            .expect("the synthetic boot sector is valid");
+        (boot, extent, root_sector * 512, (root_sector + 32) * 512)
+    }
+
+    /// `ADR-0028` stage 3. A FAT12 or FAT16 volume's deleted entries are
+    /// assessed as FAT32's are: an entry whose fields locate no content gets
+    /// its `no content` event and count, one that implies a free run is
+    /// recoverable. Built here as the FAT32 tests above build theirs: a root
+    /// region of four deleted entries and a FAT of zeros.
+    #[test]
+    fn a_fat1216_deleted_file_is_assessed_as_a_fat32_one_is() {
+        for fat16 in [true, false] {
+            let (boot, extent, root_at, _) = fat1216_volume(fat16);
             let mut image = MemoryImage::new(IMAGE_BYTES);
             let root = [
                 // A deleted file of size zero.
                 slot(b"\xE5ERO    TXT", ARCHIVE, 3, 0),
                 // A deleted file whose first cluster is reserved.
                 slot(b"\xE5ESV    TXT", ARCHIVE, 1, 512),
-                // A deleted file that implies a run: the only gap.
+                // A deleted file that implies a free run.
                 deleted(5),
                 // A deleted file whose run leaves the volume.
                 slot(b"\xE5UTR    TXT", ARCHIVE, 0xF000, 512),
             ];
             for (i, e) in root.iter().enumerate() {
-                image.write(first_sector * 512 + (i * 32) as u64, e);
+                image.write(root_at + (i * 32) as u64, e);
             }
             let mut counts = RunCounts::default();
             let mut listed = Listed::default();
@@ -2784,11 +2763,117 @@ mod tests {
             assert_eq!(counts.reserved_cluster(), 1, "fat16: {fat16}");
             assert_eq!(counts.run_out_of_range(), 1, "fat16: {fat16}");
 
-            // Only the entry that implies a run is a gap.
-            assert_eq!(listed.not_assessed, [(Place::Root, 2)], "fat16: {fat16}");
-            assert_eq!(counts.fat1216_not_assessed(), 1, "fat16: {fat16}");
-            assert!(!listed.assessed_a_run, "fat16: {fat16}");
-            assert_eq!(counts.free_runs(), 0, "fat16: {fat16}");
+            // The entry that implies a free run is recoverable, and counted;
+            // nothing is a gap.
+            assert_eq!(listed.recoverable, [(Place::Root, 2)], "fat16: {fat16}");
+            assert_eq!(counts.free_runs(), 1, "fat16: {fat16}");
+            assert_eq!(counts.gaps(), 0, "fat16: {fat16}");
+            assert_eq!(counts.coverage(), Coverage::Complete, "fat16: {fat16}");
+        }
+    }
+
+    /// `ADR-0028` Decision G. A deleted FAT12 or FAT16 entry whose
+    /// `DIR_FstClusHI` is not zero is refused, naming the field, and is not a
+    /// gap; it collects no claim, so the entry beside it whose low word names
+    /// the same cluster is not shared with it. A live file of an orphaned
+    /// listing with a high word is refused alike.
+    #[test]
+    fn a_fat1216_deleted_entry_with_a_high_word_is_refused_and_claims_nothing() {
+        for fat16 in [true, false] {
+            let (boot, extent, root_at, data_at) = fat1216_volume(fat16);
+            let mut image = MemoryImage::new(IMAGE_BYTES);
+            let root = [
+                // First cluster 5 in the low word, 1 in the high word.
+                slot(b"\xE5IGH    TXT", ARCHIVE, 0x0001_0005, 512),
+                // The same low word, a zero high word: a plain deleted file.
+                deleted(5),
+            ];
+            for (i, e) in root.iter().enumerate() {
+                image.write(root_at + (i * 32) as u64, e);
+            }
+            // A directory nothing names, at cluster 20, holding a live file
+            // with a high word: lost as a deleted one is.
+            let dir_at = data_at + 18 * 4 * 512;
+            for (i, e) in [
+                slot(b".          ", DIRECTORY, 20, 0),
+                slot(b"..         ", DIRECTORY, 0, 0),
+                slot(b"LIVE    TXT", ARCHIVE, 0x0002_0009, 512),
+            ]
+            .iter()
+            .enumerate()
+            {
+                image.write(dir_at + (i * 32) as u64, e);
+            }
+            let mut counts = RunCounts::default();
+            let mut listed = Listed::default();
+
+            report_root_directory(
+                &mut image,
+                &boot,
+                extent,
+                1,
+                reporting(),
+                &mut counts,
+                &mut listed,
+            );
+
+            let high: Vec<(Place, usize, u16)> = listed
+                .ineligible
+                .iter()
+                .filter_map(|(p, s, r)| match r {
+                    Ineligible::HighWordNotZero { high } => Some((*p, *s, *high)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                high,
+                [(Place::Root, 0, 1), (Place::Cluster(20), 2, 2)],
+                "fat16: {fat16}"
+            );
+            assert_eq!(counts.high_word_not_zero(), 2, "fat16: {fat16}");
+            assert!(
+                listed.shared.is_empty(),
+                "fat16: {fat16}: {:?}",
+                listed.shared
+            );
+            assert_eq!(listed.recoverable, [(Place::Root, 1)], "fat16: {fat16}");
+            assert_eq!(counts.gaps(), 0, "not a gap, fat16: {fat16}");
+        }
+    }
+
+    /// `ADR-0028` Decision H. A root-region entry is an owner of a claim like
+    /// any other: two deleted root entries naming one cluster are both
+    /// refused, each naming the other as `Place::Root`.
+    #[test]
+    fn two_fat1216_root_entries_that_share_a_cluster_are_both_refused() {
+        for fat16 in [true, false] {
+            let (boot, extent, root_at, _) = fat1216_volume(fat16);
+            let mut image = MemoryImage::new(IMAGE_BYTES);
+            image.write(root_at, &deleted(10));
+            image.write(root_at + 5 * 32, &deleted(10));
+            let mut counts = RunCounts::default();
+            let mut listed = Listed::default();
+
+            report_root_directory(
+                &mut image,
+                &boot,
+                extent,
+                1,
+                reporting(),
+                &mut counts,
+                &mut listed,
+            );
+
+            assert_eq!(
+                listed.shared,
+                [
+                    (Place::Root, 0, Place::Root, 5),
+                    (Place::Root, 5, Place::Root, 0)
+                ],
+                "fat16: {fat16}"
+            );
+            assert!(listed.recoverable.is_empty(), "fat16: {fat16}");
+            assert_eq!(counts.refused(), 2, "fat16: {fat16}");
         }
     }
 

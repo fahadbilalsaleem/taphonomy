@@ -377,7 +377,10 @@ against three NIST CFReDS deleted-file-recovery images and The Sleuth Kit:
 every file it recovered from their FAT32 partitions equals the sectors NIST
 documents and The Sleuth Kit's recovery; it refused one file The Sleuth Kit
 recovered correctly; and it reached four of the fifteen deleted files. The
-other ten are on FAT12 and FAT16 partitions it does not analyse.
+other ten are on FAT12 and FAT16 partitions it did not then analyse. With
+FAT12 and FAT16 read (`ADR-0028`) it recovers eight of those ten, each
+equal to NIST's content by sha256, and refuses the two fragmented `dfr-02`
+files; none is wrong.
 
 Against the phases of section 8:
 
@@ -387,9 +390,9 @@ Against the phases of section 8:
 | 1 Safe device discovery | Not started: the tool reads disk images, and physical devices are outside its current scope |
 | 2 Evidence acquisition | Not started, for the same reason |
 | 3 Evidence inspection | Done for MBR partition tables and the FAT family's identification |
-| 4 First recovery engine | Done for FAT32 and exFAT |
+| 4 First recovery engine | Done for FAT12, FAT16, FAT32 and exFAT |
 | 5 Recovery laboratory | In part: deletion, two fragmentation arrangements, single-field corruption and known-good files are fixtures; filesystem-wide corruption and partial damage are not |
-| 6 Additional filesystems | In part: exFAT is read and recovered from; FAT12 and FAT16 are the nearest |
+| 6 Additional filesystems | In part: exFAT, FAT12 and FAT16 are read and recovered from; NTFS is the nearest |
 | 7 Specialized recovery | Not started |
 
 Against the development sequence the project began with:

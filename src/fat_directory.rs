@@ -287,6 +287,11 @@ pub enum EntryKind {
         directory: bool,
         /// First cluster, assembled from the high and low words.
         first_cluster: u32,
+        /// `DIR_FstClusHI` as stored, kept apart from `first_cluster` on a
+        /// FAT12 or FAT16 volume, where it is not part of the first cluster
+        /// (`ADR-0028` Decision G); 0 on FAT32, whose `first_cluster`
+        /// already holds it.
+        fst_clus_hi: u16,
         /// Size in bytes. Always zero for a directory.
         file_size: u32,
         /// `DIR_NTRes`, recorded and not interpreted.
@@ -344,6 +349,9 @@ pub enum DeletedKind {
         directory: bool,
         /// First cluster, assembled from the high and low words.
         first_cluster: u32,
+        /// `DIR_FstClusHI` as stored, kept apart from `first_cluster` on a
+        /// FAT12 or FAT16 volume (`ADR-0028` Decision G); 0 on FAT32.
+        fst_clus_hi: u16,
         /// Size in bytes. Always zero for a directory.
         file_size: u32,
         /// `DIR_NTRes`, recorded and not interpreted.
@@ -736,6 +744,7 @@ pub fn classify(entry: &[u8; ENTRY_BYTES]) -> EntryKind {
                 raw_name,
                 directory: attr & ATTR_DIRECTORY != 0,
                 first_cluster: (high << 16) | low,
+                fst_clus_hi: 0,
                 file_size: le_u32(entry, OFF_FILE_SIZE),
                 nt_res: entry[OFF_NT_RES],
             }
@@ -771,6 +780,7 @@ fn classify_deleted(entry: &[u8; ENTRY_BYTES], attr: u8) -> DeletedKind {
                 surviving_name,
                 directory: attr & ATTR_DIRECTORY != 0,
                 first_cluster: (high << 16) | low,
+                fst_clus_hi: 0,
                 file_size: le_u32(entry, OFF_FILE_SIZE),
                 nt_res: entry[OFF_NT_RES],
             }
@@ -1511,14 +1521,25 @@ impl Scan {
         let high = le_u16(raw, OFF_FST_CLUS_HI);
         let low = le_u16(raw, OFF_FST_CLUS_LO) as u32;
         let deleted = match &mut kind {
-            EntryKind::ShortName { first_cluster, .. } => {
+            EntryKind::ShortName {
+                first_cluster,
+                fst_clus_hi,
+                ..
+            } => {
                 *first_cluster = low;
+                *fst_clus_hi = high;
                 false
             }
             EntryKind::Deleted {
-                was: DeletedKind::ShortName { first_cluster, .. },
+                was:
+                    DeletedKind::ShortName {
+                        first_cluster,
+                        fst_clus_hi,
+                        ..
+                    },
             } => {
                 *first_cluster = low;
+                *fst_clus_hi = high;
                 true
             }
             _ => return kind,
@@ -1906,6 +1927,7 @@ mod tests {
                     surviving_name: *b"ELLO   TXT",
                     directory: false,
                     first_cluster: 0x0001_0007,
+                    fst_clus_hi: 0,
                     file_size: 0x2A,
                     nt_res: 0x18,
                 }

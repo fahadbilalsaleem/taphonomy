@@ -345,17 +345,19 @@ without a measurement that needs it.
 
 ---
 
-## FAT12 and FAT16 are listed and their deleted files are not assessed
+## FAT12 and FAT16: what is refused, and what is not measured
 
-Every CFReDS FAT image carries a FAT12 or FAT16 partition and a FAT16
-partition beside its FAT32 one. EXP-0008 found ten of the fifteen
-deleted files on three of those images on partitions the tool did not
-read. It now reads them (`ADR-0028` stage 2): the root region and every
-directory below it are listed, live and deleted. It does not yet assess or
-recover a deleted FAT12 or FAT16 file. The report states each as `NOT
-ASSESSED: FAT12/16 recovery is not implemented` and counts it, so coverage
-is honest and never `complete` for such a volume; reach is unchanged until
-recovery lands. FAT copies that disagree are not detected, as on FAT32.
+EXP-0008 found ten of the fifteen deleted files on the CFReDS images on
+FAT12 and FAT16 partitions the tool did not read. It reads them now
+(`ADR-0028`) and recovers eight of the ten, each equal to NIST's content;
+the other two, on `dfr-02`'s FAT16 partitions, are refused, each in two
+fragments around a live file, as the same image's FAT32 file is (see the
+entry on fragmentation below). A deleted entry whose `DIR_FstClusHI` is
+not zero is refused, naming the field; no entry on the six CFReDS
+partitions has one, so that rule is untested on real evidence. FAT copies
+that disagree are not detected, as on FAT32. No FAT12 or FAT16 volume
+written by anything but `mkfs.vfat` and mtools, apart from CFReDS's, has
+been measured.
 
 ---
 

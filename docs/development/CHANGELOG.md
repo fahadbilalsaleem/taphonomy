@@ -16,22 +16,25 @@ history.
   `extraction::Destination`, which names a recovered file. `Place` prints
   `c<n>` for a cluster and `root` for the region, so every FAT32 report line
   and recovered file name is as it was. `read_fat_entry` takes a
-  `fat_directory::FatWidth`, and every caller passes the FAT32 width: FAT12
-  and FAT16 are not yet read.
-- FAT12 and FAT16 volumes are analysed and listed (`ADR-0028` stage 2). A
-  partition or a sector-0 volume of those types is no longer counted as a
-  filesystem not analysed: its fixed root region and every directory below
-  it are read, live and deleted entries are reported, and deleted
-  directories and orphans are walked as on FAT32. The first cluster of a
-  FAT12 or FAT16 entry is `DIR_FstClusLO` alone, and a non-zero high word
-  is reported. A boot sector whose root entry count or 16-bit FAT size is
-  zero is refused.
-- **No deleted FAT12 or FAT16 file is assessed or recovered yet.** Each
-  deleted file entry that implies a run is reported `NOT ASSESSED: FAT12/16
-  recovery is not implemented` and counted in `entries not assessed`, so a
-  FAT12 or FAT16 volume with a deleted file reports `coverage incomplete`,
-  never `complete`. `--recover` writes nothing from those volumes.
-- Library API (`ADR-0028` stage 2): `fat32::Fat32BootSector` is
+  `fat_directory::FatWidth`, taken from the boot sector.
+- FAT12 and FAT16 volumes are analysed, and their deleted files are
+  assessed and recovered as FAT32's are (`ADR-0028`). A partition or a
+  sector-0 volume of those types is no longer counted as a filesystem not
+  analysed: its fixed root region and every directory below it are read,
+  live and deleted entries are reported, and deleted directories and
+  orphans are walked as on FAT32. A deleted file is assessed by
+  `ADR-0010`'s contiguity rule (a run that crosses an allocated cluster is
+  refused), `ADR-0026`'s shared-run rule applies with a root-region entry
+  an owner like any other, and with `--recover` a free run is written and
+  reported `RECONSTRUCTED`, named
+  `p<partition>-root-s<slot>-first-<cluster>.bin` for a root-region entry. The first cluster of a FAT12 or FAT16 entry is
+  `DIR_FstClusLO` alone; a live entry whose `DIR_FstClusHI` is not zero is
+  listed with an observation, and a deleted one (or a live file of an
+  orphaned listing) is refused, naming the field, and counted on the
+  `unrecovered` line as `high word not zero`, not as a gap. A boot sector
+  whose root entry count or 16-bit FAT size is zero is refused.
+- Library API (`ADR-0028` stages 2 and 3, as one change since none was
+  released): `fat32::Fat32BootSector` is `fat32::Fat32BootSector` is
   `FatBootSector`, with a `width`, a `root: RootLocation` (a cluster chain
   or a fixed region) and the FAT32-only fields in `fat32: Option<Fat32Only>`
   (`root_cluster()` replaces the field); `Fat32Error` is `FatBootError`
@@ -40,9 +43,11 @@ history.
   `FatObservation`. `fat_directory::DirectoryObservation`'s `cluster` is
   `place: Place`, and `HighWordNotZero` is new; `Directory` has a
   `region: Option<RootRegion>`; `enumerate_region` reads a fixed root;
-  `FatWidth::fat_bytes` is new. `analysis::Event::Fat1216NotAssessed` and
-  `RunCounts::fat1216_not_assessed` are new. The report prints a FAT12 or
-  FAT16 volume's `root region` where a FAT32 volume's root cluster, backup
+  `FatWidth::fat_bytes` is new. `EntryKind::ShortName` and
+  `DeletedKind::ShortName` have `fst_clus_hi: u16` (the stored high word on
+  FAT12 and FAT16, 0 on FAT32), `fat_recovery::Ineligible::HighWordNotZero`
+  is new, and `RunCounts::high_word_not_zero` counts it. The report prints
+  a FAT12 or FAT16 volume's `root region` where a FAT32 volume's root cluster, backup
   boot sector and FAT mirroring are; a root-region entry's position is
   `root s<slot>`.
 
