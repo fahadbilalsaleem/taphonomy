@@ -21,7 +21,7 @@ use taphonomy::fat_directory::{
     DeletedKind, DirectoryObservation, EntryKind, FirstByte, Place, associate, enumerate_root,
     recovered_name,
 };
-use taphonomy::fat32::{Fat32BootSector, parse_boot_sector};
+use taphonomy::fat32::{FatBootSector, parse_boot_sector};
 use taphonomy::filesystem::{VBR_SIZE, VolumeExtent};
 use taphonomy::partition::{PartitionTable, SECTOR_SIZE, parse_mbr};
 
@@ -49,7 +49,7 @@ fn fixture(name: &str) -> PathBuf {
 /// because every fixture is a complete regular file, where the two cannot
 /// differ. Production code derives the bound from `HashResult::bytes_read`,
 /// as `src/main.rs` does.
-fn open_volume(name: &str) -> (EvidenceFile, Fat32BootSector, VolumeExtent) {
+fn open_volume(name: &str) -> (EvidenceFile, FatBootSector, VolumeExtent) {
     let mut evidence = EvidenceFile::open(fixture(name)).expect("opening fixture");
     let sectors = evidence.reported_size() / SECTOR_SIZE as u64;
 
@@ -261,8 +261,8 @@ fn a_single_cluster_root_ends_at_its_first_cluster() {
     let (mut evidence, boot, extent) = open_volume("fat32-root-entries.img");
     let root = enumerate_root(&mut evidence, &boot, extent).expect("enumerating");
 
-    assert_eq!(root.clusters, vec![boot.root_cluster]);
-    assert_eq!(boot.root_cluster, 2);
+    assert_eq!(root.clusters, vec![boot.root_cluster().expect("FAT32")]);
+    assert_eq!(boot.root_cluster(), Some(2));
 }
 
 /// The fixture that exists because no other one exercises chain walking.
@@ -637,7 +637,7 @@ fn the_residue_fixture_ends_early_and_reports_what_follows() {
     assert_eq!(
         root.observations,
         vec![DirectoryObservation::ContentAfterTerminator {
-            cluster: 2,
+            place: Place::Cluster(2),
             first_slot: 6,
             slots: 5,
         }],

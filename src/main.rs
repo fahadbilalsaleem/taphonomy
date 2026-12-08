@@ -32,7 +32,7 @@ use taphonomy::fat_directory::{
     DeletedKind, Directory, Entry, EntryKind, FirstByte, associate, recovered_name,
 };
 use taphonomy::fat_recovery::{Extraction, Listing, Output};
-use taphonomy::fat32::Fat32BootSector;
+use taphonomy::fat32::{FatBootSector, RootLocation};
 use taphonomy::filesystem::Identification;
 use taphonomy::gpt::{self, HeaderUsed};
 use taphonomy::validation::{Outcome, Validation};
@@ -580,6 +580,18 @@ impl Sink for StdoutSink<'_> {
                     entry_position(entry)
                 );
             }
+            Event::Fat1216NotAssessed {
+                listing,
+                part,
+                entry,
+            } => {
+                self.head_content(listing, part);
+                say!(
+                    self.out,
+                    "        {:<9} NOT ASSESSED: FAT12/16 recovery is not implemented",
+                    entry_position(entry)
+                );
+            }
             Event::Ineligible {
                 listing,
                 part,
@@ -1105,14 +1117,37 @@ fn print_identified(
     }
 }
 
-/// Prints a FAT32 volume's validated boot sector.
-fn print_boot_sector(out: &mut Report, boot: &Fat32BootSector) {
-    say!(out, "    root cluster         {}", boot.root_cluster);
-    say!(out, "    backup boot sector   {}", boot.backup_boot_sector);
+/// Prints a FAT volume's validated boot sector. A FAT32 volume's root
+/// cluster, backup boot sector and FAT mirroring are as they were; a FAT12
+/// or FAT16 volume has none of them and states where its fixed root region
+/// is instead (`ADR-0028` Decision E).
+fn print_boot_sector(out: &mut Report, boot: &FatBootSector) {
+    match (boot.root, boot.fat32) {
+        (RootLocation::Chain { cluster }, Some(only)) => {
+            say!(out, "    root cluster         {cluster}");
+            say!(out, "    backup boot sector   {}", only.backup_boot_sector);
 
-    match boot.active_fat() {
-        Some(n) => say!(out, "    FAT mirroring        disabled, FAT {n} active"),
-        None => say!(out, "    FAT mirroring        enabled"),
+            match boot.active_fat() {
+                Some(n) => say!(out, "    FAT mirroring        disabled, FAT {n} active"),
+                None => say!(out, "    FAT mirroring        enabled"),
+            }
+        }
+        (
+            RootLocation::Region {
+                first_sector,
+                sectors,
+                entries,
+            },
+            _,
+        ) => say!(
+            out,
+            "    root region          first sector {first_sector}, {sectors} sectors, {entries} entries"
+        ),
+        // A chain root belongs to a FAT32 boot sector, which always has its
+        // FAT32-only fields: the parser builds both together.
+        (RootLocation::Chain { cluster }, None) => {
+            say!(out, "    root cluster         {cluster}");
+        }
     }
 
     if let Some(id) = boot.volume_id {
@@ -1139,7 +1174,16 @@ fn print_directory(out: &mut Report, heading: &str, directory: &Directory) {
     let chain: Vec<String> = directory.clusters.iter().map(|c| c.to_string()).collect();
 
     say!(out, "    {heading}");
-    say!(out, "      cluster chain      {}", chain.join(" -> "));
+    match directory.region {
+        None => say!(out, "      cluster chain      {}", chain.join(" -> ")),
+        // `ADR-0028` Decision E: a fixed region has no chain to print.
+        Some(region) => say!(
+            out,
+            "      cluster chain      none (fixed root region, sectors {} to {})",
+            region.first_sector,
+            region.first_sector + region.sectors.saturating_sub(1)
+        ),
+    }
     say!(out, "      entries            {}", directory.entries.len());
     say!(
         out,
@@ -1338,7 +1382,7 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     print_gap(
         out,
         "entries not assessed",
-        counts.not_assessed() + counts.exfat_not_assessed(),
+        counts.not_assessed() + counts.fat1216_not_assessed() + counts.exfat_not_assessed(),
     );
     print_gap(
         out,
@@ -1422,7 +1466,7 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     );
     push_part(
         &mut unrecovered,
-        counts.not_assessed() + counts.exfat_not_assessed(),
+        counts.not_assessed() + counts.fat1216_not_assessed() + counts.exfat_not_assessed(),
         "not assessed",
     );
     push_part(

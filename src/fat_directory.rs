@@ -1,19 +1,24 @@
-//! FAT directory entries and FAT32 directory enumeration.
+//! FAT directory entries and FAT12, FAT16 and FAT32 directory enumeration.
 //!
-//! The root and every live directory are read along their cluster chain.
-//! A deleted directory's chain is zeroed, so it is read from its first
-//! cluster alone, and only after that cluster identifies itself. ADR-0016.
+//! The root of a FAT32 volume and every live directory are read along their
+//! cluster chain. A deleted directory's chain is zeroed, so it is read from
+//! its first cluster alone, and only after that cluster identifies itself.
+//! ADR-0016.
 //!
 //! # What is shared and what is not
 //!
 //! The 32-byte directory entry structure parsed by [`classify`] is identical
-//! on FAT12, FAT16 and FAT32. That part of this module would serve all three.
+//! on FAT12, FAT16 and FAT32, and so is the scan of a directory's slots,
+//! which a root region and a cluster both go through.
 //!
-//! [`enumerate_root`] and its siblings are FAT32-only. On FAT12 and FAT16
-//! the root directory is a fixed-size region located immediately after the
-//! last FAT and sized by `BPB_RootEntCnt`; there is no cluster chain to
-//! walk. FAT32 sets that field to zero and stores the root directory as an
-//! ordinary cluster chain.
+//! The root directory of FAT12 and FAT16 is a fixed-size region located
+//! immediately after the last FAT and sized by `BPB_RootEntCnt`; there is no
+//! cluster chain to walk (`ADR-0028` Decision E). [`enumerate_root`] reads
+//! either kind, as the boot sector's [`RootLocation`] says. FAT32 sets that
+//! field to zero and stores the root directory as an ordinary cluster chain.
+//! FAT12 and FAT16 entries have no `DIR_FstClusHI`: their first cluster is
+//! `DIR_FstClusLO` alone, and a non-zero high word is an observation
+//! (`ADR-0028` Decision G).
 //!
 //! The module is named for FAT rather than for directories generally because
 //! chain walking is not shared beyond it.
@@ -40,7 +45,7 @@ use std::fmt;
 use crate::error::Error;
 use crate::evidence::EvidenceReader;
 use crate::fat::FIRST_DATA_CLUSTER;
-use crate::fat32::Fat32BootSector;
+use crate::fat32::{FatBootSector, RootLocation};
 use crate::filesystem::{VolumeExtent, le_u16, le_u32};
 
 /// Bytes in one directory entry.
@@ -204,11 +209,21 @@ impl FatWidth {
     }
 
     /// The width of the volume `boot` describes: the one place every FAT
-    /// read takes its width from. A FAT32 boot sector is the only one
-    /// parsed on this stage, so it is FAT32's; `ADR-0028` stage 2 derives
-    /// it from the cluster count here and nowhere else.
-    pub(crate) fn of(_boot: &Fat32BootSector) -> FatWidth {
-        FatWidth::ThirtyTwo
+    /// read takes its width from. The boot sector parser sets it from the
+    /// volume's cluster count (`ADR-0028` Decision A), so no caller derives
+    /// it again.
+    pub(crate) fn of(boot: &FatBootSector) -> FatWidth {
+        boot.width
+    }
+
+    /// Bytes a FAT needs to hold `entries` entries: 1.5, 2 or 4 each,
+    /// rounded up to a whole byte for 12-bit entries.
+    pub fn fat_bytes(self, entries: u64) -> u64 {
+        match self {
+            FatWidth::Twelve => (entries * 3).div_ceil(2),
+            FatWidth::Sixteen => entries * 2,
+            FatWidth::ThirtyTwo => entries * 4,
+        }
     }
 }
 
@@ -394,10 +409,10 @@ pub enum DirectoryObservation {
     /// on real evidence that residue is a record of what the directory
     /// previously held.
     ContentAfterTerminator {
-        cluster: u32,
+        place: Place,
         /// First slot after the terminator holding a non-zero byte.
         first_slot: usize,
-        /// How many slots in this cluster hold non-zero bytes.
+        /// How many slots in this place hold non-zero bytes.
         slots: usize,
     },
 
@@ -408,49 +423,90 @@ pub enum DirectoryObservation {
     /// name field is untrusted evidence and rendering it would put
     /// arbitrary bytes on the reader's terminal.
     NameNotPrintableAscii {
-        cluster: u32,
+        place: Place,
         slot: usize,
         raw_name: [u8; NAME_LEN],
     },
 
     /// An entry sets both the directory and volume-id attribute bits.
-    InvalidAttribute { cluster: u32, slot: usize, attr: u8 },
+    InvalidAttribute { place: Place, slot: usize, attr: u8 },
+
+    /// A FAT12 or FAT16 entry whose `DIR_FstClusHI` is not zero.
+    ///
+    /// The specification says the high word is always zero on those types,
+    /// and Linux and dosfstools ignore it there (`ADR-0028` Decision G). The
+    /// entry's first cluster is `DIR_FstClusLO` alone. Reported for a live
+    /// and for a deleted entry alike; a deleted one is refused later, in the
+    /// recovery stage, because which cluster its data began at cannot then
+    /// be told.
+    HighWordNotZero {
+        place: Place,
+        slot: usize,
+        /// The high word as stored.
+        high: u16,
+        /// Whether the entry is a deleted one.
+        deleted: bool,
+    },
+}
+
+/// How a place reads in a sentence: `cluster 5`, or `root region`.
+struct PlaceText(Place);
+
+impl fmt::Display for PlaceText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Place::Cluster(cluster) => write!(f, "cluster {cluster}"),
+            Place::Root => f.write_str("root region"),
+        }
+    }
 }
 
 impl fmt::Display for DirectoryObservation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DirectoryObservation::ContentAfterTerminator {
-                cluster,
+                place,
                 first_slot,
                 slots,
             } => write!(
                 f,
-                "cluster {cluster} holds content after the terminator: \
-                 {slots} slots from slot {first_slot}"
+                "{} holds content after the terminator: \
+                 {slots} slots from slot {first_slot}",
+                PlaceText(*place)
             ),
             DirectoryObservation::NameNotPrintableAscii {
-                cluster,
+                place,
                 slot,
                 raw_name,
             } => {
                 write!(
                     f,
-                    "cluster {cluster} slot {slot} name is not printable ASCII: "
+                    "{} slot {slot} name is not printable ASCII: ",
+                    PlaceText(*place)
                 )?;
                 for byte in raw_name {
                     write!(f, "{byte:02x}")?;
                 }
                 Ok(())
             }
-            DirectoryObservation::InvalidAttribute {
-                cluster,
+            DirectoryObservation::InvalidAttribute { place, slot, attr } => write!(
+                f,
+                "{} slot {slot} sets both the directory and \
+                 volume label attributes: {attr:#04x}",
+                PlaceText(*place)
+            ),
+            DirectoryObservation::HighWordNotZero {
+                place,
                 slot,
-                attr,
+                high,
+                deleted,
             } => write!(
                 f,
-                "cluster {cluster} slot {slot} sets both the directory and \
-                 volume label attributes: {attr:#04x}"
+                "{} slot {slot} is a{} entry whose DIR_FstClusHI is {high:#06x}, \
+                 which FAT12 and FAT16 do not use; its first cluster is read from \
+                 DIR_FstClusLO alone",
+                PlaceText(*place),
+                if *deleted { " deleted" } else { " live" }
             ),
         }
     }
@@ -560,11 +616,27 @@ pub struct Directory {
     /// ADR-0009 section 4.5 records why no second limit is imposed.
     pub residue: Vec<Entry>,
 
-    /// Clusters walked, in chain order.
+    /// Clusters walked, in chain order. Empty for a fixed root region, which
+    /// has no chain.
     pub clusters: Vec<u32>,
+
+    /// The fixed root region this listing was read from, for a FAT12 or
+    /// FAT16 root; `None` for every directory with a cluster chain.
+    pub region: Option<RootRegion>,
 
     /// Findings that did not prevent enumeration.
     pub observations: Vec<DirectoryObservation>,
+}
+
+/// Where a FAT12 or FAT16 root region lies, as the report states it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RootRegion {
+    /// First sector of the region, relative to the volume.
+    pub first_sector: u32,
+    /// Sectors the region occupies.
+    pub sectors: u32,
+    /// Entries the region holds: `BPB_RootEntCnt`.
+    pub entries: u16,
 }
 
 impl Directory {
@@ -896,7 +968,7 @@ fn trim_trailing_spaces(bytes: &[u8]) -> &str {
 
 /// Byte offset of a cluster's first sector, relative to the evidence.
 pub(crate) fn cluster_offset(
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     cluster: u32,
 ) -> Result<u64, DirectoryError> {
@@ -918,7 +990,7 @@ pub(crate) fn cluster_offset(
 /// cannot fall outside the FAT region for a cluster the caller has already
 /// range-checked.
 fn fat_entry_offset(
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     fat_index: u8,
     width: FatWidth,
@@ -941,21 +1013,84 @@ fn fat_entry_offset(
 
 /// Enumerates the root directory.
 ///
-/// Walks the cluster chain from `boot.root_cluster`, reading one cluster at
-/// a time. Chain links come from the active FAT: FAT 0 when mirroring is
-/// enabled, and the FAT named by `BPB_ExtFlags` when it is not. Reading
-/// FAT 0 unconditionally would return unmaintained data on a volume where
-/// mirroring is disabled.
+/// For a FAT32 volume, walks the cluster chain from its root cluster,
+/// reading one cluster at a time. Chain links come from the active FAT: FAT
+/// 0 when mirroring is enabled, and the FAT named by `BPB_ExtFlags` when it
+/// is not. Reading FAT 0 unconditionally would return unmaintained data on a
+/// volume where mirroring is disabled. A FAT12 or FAT16 volume has no such
+/// field, and its FAT 0 is read (`ADR-0028` Decision D).
+///
+/// For a FAT12 or FAT16 volume, reads the fixed root region instead
+/// ([`enumerate_region`]).
 ///
 /// Every cluster is scanned in full. The entry listing ends at the first
 /// terminator, and non-zero content beyond it is reported as an observation
 /// rather than listed or discarded.
 pub fn enumerate_root<R: EvidenceReader>(
     reader: &mut R,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
 ) -> Result<Directory, DirectoryError> {
-    enumerate(reader, boot, extent, boot.root_cluster, Chain::Follow).map(|(root, _)| root)
+    match boot.root {
+        RootLocation::Chain { cluster } => {
+            enumerate(reader, boot, extent, cluster, Chain::Follow).map(|(root, _)| root)
+        }
+        RootLocation::Region {
+            first_sector,
+            sectors,
+            entries,
+        } => enumerate_region(
+            reader,
+            boot,
+            extent,
+            RootRegion {
+                first_sector,
+                sectors,
+                entries,
+            },
+        ),
+    }
+}
+
+/// Reads a FAT12 or FAT16 volume's fixed root region.
+///
+/// `ADR-0028` Decision E. The region is `region.entries` 32-byte entries
+/// starting at `region.first_sector`, the sector after the last FAT. Exactly
+/// those bytes are read: at most 65,535 * 32 bytes, one allocation, because
+/// `BPB_RootEntCnt` is 16 bits. Bytes of the region's last sector past the
+/// last entry are not entries and are not read. The listing ends at the
+/// first entry whose first byte is `0x00`, or after the last entry where
+/// there is none: the end of the region is not an error, because a full
+/// root has no terminator. Non-zero entries after a terminator are residue,
+/// as in a cluster. The region has no chain, no `.` and no `..`, and no FAT
+/// is read.
+///
+/// The region's position was checked against the volume's total sectors when
+/// the boot sector was parsed; the read itself fails as an evidence error
+/// if the evidence is shorter, never as a panic.
+pub fn enumerate_region<R: EvidenceReader>(
+    reader: &mut R,
+    boot: &FatBootSector,
+    extent: VolumeExtent,
+    region: RootRegion,
+) -> Result<Directory, DirectoryError> {
+    // Two 32-bit sector numbers added and multiplied by a 16-bit sector
+    // size cannot overflow 64 bits, so no checked arithmetic is needed here.
+    let offset = (extent.start_lba as u64 + region.first_sector as u64)
+        * boot.geometry.bytes_per_sector as u64;
+    let mut buffer = vec![0u8; region.entries as usize * ENTRY_BYTES];
+    reader.read_exact_at(offset, &mut buffer)?;
+
+    let mut scan = Scan::new(FatWidth::of(boot));
+    scan.slots(&buffer, Place::Root)?;
+
+    Ok(Directory {
+        entries: scan.entries,
+        residue: scan.residue,
+        clusters: Vec::new(),
+        region: Some(region),
+        observations: scan.observations,
+    })
 }
 
 /// Enumerates a live directory below the root, from its first cluster.
@@ -964,7 +1099,7 @@ pub fn enumerate_root<R: EvidenceReader>(
 /// exactly as the root is, with the same bounds.
 pub fn enumerate_directory<R: EvidenceReader>(
     reader: &mut R,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     first_cluster: u32,
 ) -> Result<Directory, DirectoryError> {
@@ -1034,7 +1169,7 @@ pub enum DeletedDirectory {
 /// which EXP-0005 finding 2 measured.
 pub fn enumerate_deleted_directory<R: EvidenceReader>(
     reader: &mut R,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     first_cluster: u32,
 ) -> Result<DeletedDirectory, DirectoryError> {
@@ -1087,7 +1222,7 @@ pub fn enumerate_deleted_directory<R: EvidenceReader>(
 /// ADR-0016 Decision C again, the FAT's included.
 pub fn begins_directory<R: EvidenceReader>(
     reader: &mut R,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     cluster: u32,
 ) -> Result<bool, DirectoryError> {
@@ -1174,7 +1309,7 @@ enum Chain {
 /// Returns the listing and whether a terminator was found.
 fn enumerate<R: EvidenceReader>(
     reader: &mut R,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     first_cluster: u32,
     chain: Chain,
@@ -1191,13 +1326,10 @@ fn enumerate<R: EvidenceReader>(
     let last_cluster = boot.geometry.cluster_count as u64 + FIRST_DATA_CLUSTER as u64;
 
     let mut buffer = vec![0u8; cluster_bytes];
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut residue: Vec<Entry> = Vec::new();
     let mut clusters: Vec<u32> = Vec::new();
-    let mut observations: Vec<DirectoryObservation> = Vec::new();
+    let mut scan = Scan::new(FatWidth::of(boot));
 
     let mut cluster = first_cluster;
-    let mut terminated = false;
 
     loop {
         if (cluster as u64) < FIRST_DATA_CLUSTER as u64 || cluster as u64 >= last_cluster {
@@ -1219,84 +1351,7 @@ fn enumerate<R: EvidenceReader>(
         let offset = cluster_offset(boot, extent, cluster)?;
         reader.read_exact_at(offset, &mut buffer)?;
 
-        let mut residue_first: Option<usize> = None;
-        let mut residue_slots = 0usize;
-
-        // `as_chunks` yields `&[u8; ENTRY_BYTES]`, so `classify` receives the
-        // fixed-size array with no intermediate copy, and the bounds
-        // obligation of `le_u16` and `le_u32` is discharged by the type
-        // rather than by reconstructing the array here. The remainder is
-        // always empty: a cluster is a whole number of 512-byte sectors, so
-        // its length is always a multiple of 32.
-        for (slot, raw) in buffer.as_chunks::<ENTRY_BYTES>().0.iter().enumerate() {
-            if terminated {
-                if raw.iter().any(|b| *b != 0) {
-                    residue_first.get_or_insert(slot);
-                    residue_slots += 1;
-
-                    // No bound is applied here. The cluster limit above
-                    // already stops the walk, and a second limit would fail
-                    // a directory the first one permits. ADR-0009 §4.5.
-                    residue.push(Entry {
-                        place: Place::Cluster(cluster),
-                        slot,
-                        kind: classify(raw),
-                    });
-                }
-                continue;
-            }
-
-            let kind = classify(raw);
-
-            if matches!(kind, EntryKind::Terminator) {
-                terminated = true;
-                continue;
-            }
-
-            match &kind {
-                EntryKind::ShortName {
-                    name: None,
-                    raw_name,
-                    ..
-                }
-                | EntryKind::VolumeLabel {
-                    name: None,
-                    raw_name,
-                } => observations.push(DirectoryObservation::NameNotPrintableAscii {
-                    cluster,
-                    slot,
-                    raw_name: *raw_name,
-                }),
-                EntryKind::Invalid { attr } => {
-                    observations.push(DirectoryObservation::InvalidAttribute {
-                        cluster,
-                        slot,
-                        attr: *attr,
-                    });
-                }
-                _ => {}
-            }
-
-            if entries.len() >= MAX_ENTRIES {
-                return Err(DirectoryError::TooLarge {
-                    entries: entries.len(),
-                });
-            }
-
-            entries.push(Entry {
-                place: Place::Cluster(cluster),
-                slot,
-                kind,
-            });
-        }
-
-        if let Some(first_slot) = residue_first {
-            observations.push(DirectoryObservation::ContentAfterTerminator {
-                cluster,
-                first_slot,
-                slots: residue_slots,
-            });
-        }
+        scan.slots(&buffer, Place::Cluster(cluster))?;
 
         if chain == Chain::FirstClusterOnly {
             break;
@@ -1323,13 +1378,162 @@ fn enumerate<R: EvidenceReader>(
 
     Ok((
         Directory {
-            entries,
-            residue,
+            entries: scan.entries,
+            residue: scan.residue,
             clusters,
-            observations,
+            region: None,
+            observations: scan.observations,
         },
-        terminated,
+        scan.terminated,
     ))
+}
+
+/// The slots of one directory, accumulated over every cluster of its chain
+/// or over the whole of a root region.
+///
+/// One scan serves both, so a slot of the root region and a slot of a
+/// cluster are classified, bounded and checked for residue by the same code.
+struct Scan {
+    width: FatWidth,
+    entries: Vec<Entry>,
+    residue: Vec<Entry>,
+    observations: Vec<DirectoryObservation>,
+    /// A terminator has been met, in this or an earlier cluster.
+    terminated: bool,
+}
+
+impl Scan {
+    fn new(width: FatWidth) -> Self {
+        Scan {
+            width,
+            entries: Vec::new(),
+            residue: Vec::new(),
+            observations: Vec::new(),
+            terminated: false,
+        }
+    }
+
+    /// Classifies every 32-byte slot of `buffer`, read from `place`.
+    ///
+    /// `buffer` is a whole number of entries: a cluster is a whole number of
+    /// 512-byte sectors, and a root region is read as `BPB_RootEntCnt`
+    /// entries.
+    fn slots(&mut self, buffer: &[u8], place: Place) -> Result<(), DirectoryError> {
+        let mut residue_first: Option<usize> = None;
+        let mut residue_slots = 0usize;
+
+        // `as_chunks` yields `&[u8; ENTRY_BYTES]`, so `classify` receives the
+        // fixed-size array with no intermediate copy, and the bounds
+        // obligation of `le_u16` and `le_u32` is discharged by the type
+        // rather than by reconstructing the array here. The remainder is
+        // always empty, for the reason above.
+        for (slot, raw) in buffer.as_chunks::<ENTRY_BYTES>().0.iter().enumerate() {
+            if self.terminated {
+                if raw.iter().any(|b| *b != 0) {
+                    residue_first.get_or_insert(slot);
+                    residue_slots += 1;
+
+                    // No bound is applied here. The cluster limit of the
+                    // walk already stops it, and a second limit would fail
+                    // a directory the first one permits. ADR-0009 §4.5.
+                    let kind = self.classify_slot(raw, place, slot);
+                    self.residue.push(Entry { place, slot, kind });
+                }
+                continue;
+            }
+
+            let kind = self.classify_slot(raw, place, slot);
+
+            if matches!(kind, EntryKind::Terminator) {
+                self.terminated = true;
+                continue;
+            }
+
+            match &kind {
+                EntryKind::ShortName {
+                    name: None,
+                    raw_name,
+                    ..
+                }
+                | EntryKind::VolumeLabel {
+                    name: None,
+                    raw_name,
+                } => self
+                    .observations
+                    .push(DirectoryObservation::NameNotPrintableAscii {
+                        place,
+                        slot,
+                        raw_name: *raw_name,
+                    }),
+                EntryKind::Invalid { attr } => {
+                    self.observations
+                        .push(DirectoryObservation::InvalidAttribute {
+                            place,
+                            slot,
+                            attr: *attr,
+                        });
+                }
+                _ => {}
+            }
+
+            if self.entries.len() >= MAX_ENTRIES {
+                return Err(DirectoryError::TooLarge {
+                    entries: self.entries.len(),
+                });
+            }
+
+            self.entries.push(Entry { place, slot, kind });
+        }
+
+        if let Some(first_slot) = residue_first {
+            self.observations
+                .push(DirectoryObservation::ContentAfterTerminator {
+                    place,
+                    first_slot,
+                    slots: residue_slots,
+                });
+        }
+
+        Ok(())
+    }
+
+    /// [`classify`], and for FAT12 and FAT16 the first cluster is
+    /// `DIR_FstClusLO` alone (`ADR-0028` Decision G, the listing half). A
+    /// non-zero `DIR_FstClusHI` is kept as an observation, for a live and a
+    /// deleted entry alike. Never reached for FAT32, whose entries keep both
+    /// words.
+    fn classify_slot(&mut self, raw: &[u8; ENTRY_BYTES], place: Place, slot: usize) -> EntryKind {
+        let mut kind = classify(raw);
+        if self.width == FatWidth::ThirtyTwo {
+            return kind;
+        }
+
+        let high = le_u16(raw, OFF_FST_CLUS_HI);
+        let low = le_u16(raw, OFF_FST_CLUS_LO) as u32;
+        let deleted = match &mut kind {
+            EntryKind::ShortName { first_cluster, .. } => {
+                *first_cluster = low;
+                false
+            }
+            EntryKind::Deleted {
+                was: DeletedKind::ShortName { first_cluster, .. },
+            } => {
+                *first_cluster = low;
+                true
+            }
+            _ => return kind,
+        };
+        if high != 0 {
+            self.observations
+                .push(DirectoryObservation::HighWordNotZero {
+                    place,
+                    slot,
+                    high,
+                    deleted,
+                });
+        }
+        kind
+    }
 }
 
 /// Reads one FAT entry, as `width` says: two bytes for a 12- or 16-bit
@@ -1339,7 +1543,7 @@ fn enumerate<R: EvidenceReader>(
 /// so one that spans a sector boundary is read like any other.
 pub(crate) fn read_fat_entry<R: EvidenceReader>(
     reader: &mut R,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     fat_index: u8,
     width: FatWidth,
@@ -1857,7 +2061,7 @@ mod tests {
     /// `ext_flags` is written verbatim so that the mirroring-disabled path,
     /// which no fixture can reach because `mkfs.vfat` offers no option to set
     /// the field, can be exercised here.
-    fn boot(ext_flags: u16) -> Fat32BootSector {
+    fn boot(ext_flags: u16) -> FatBootSector {
         use crate::fat32::{
             OFF_BACKUP_BOOT_SECTOR, OFF_EXT_FLAGS, OFF_FS_INFO_SECTOR, OFF_ROOT_CLUSTER,
             parse_boot_sector,
@@ -2112,7 +2316,7 @@ mod tests {
         assert_eq!(
             root.observations,
             vec![DirectoryObservation::ContentAfterTerminator {
-                cluster: 2,
+                place: Place::Cluster(2),
                 first_slot: 5,
                 slots: 1,
             }],
@@ -2142,7 +2346,7 @@ mod tests {
         assert!(matches!(
             root.observations.first(),
             Some(DirectoryObservation::InvalidAttribute {
-                cluster: 2,
+                place: Place::Cluster(2),
                 slot: 0,
                 ..
             })
@@ -2552,5 +2756,250 @@ mod tests {
         assert_eq!(Place::Cluster(7).to_string(), "c7");
         assert_eq!(Place::Cluster(0).to_string(), "c0");
         assert_eq!(Place::Root.to_string(), "root");
+    }
+
+    // The fixed root region of FAT12 and FAT16 (`ADR-0028` Decision E).
+    //
+    // The volume is `fat1216_sector(true)` at LBA 0: one reserved sector and
+    // two 40-sector FATs, so the root region starts at sector 81, byte 41,472,
+    // worked out here by hand and not asked of the code under test.
+
+    const REGION_BASE: u64 = 81 * 512;
+
+    fn region_extent() -> VolumeExtent {
+        VolumeExtent {
+            start_lba: 0,
+            sector_count: 40_000,
+        }
+    }
+
+    /// A FAT16 boot sector with `root_entries` root entries (512 by default,
+    /// which is 32 sectors; 16 is one sector).
+    fn region_boot(root_entries: u16) -> FatBootSector {
+        use crate::fat::OFF_ROOT_ENTRY_COUNT;
+
+        let mut s = crate::fat::tests::fat1216_sector(true);
+        s[OFF_ROOT_ENTRY_COUNT..OFF_ROOT_ENTRY_COUNT + 2]
+            .copy_from_slice(&root_entries.to_le_bytes());
+        crate::fat32::parse_boot_sector(&s, region_extent())
+            .expect("the synthetic boot sector is valid FAT16")
+    }
+
+    fn write_region(image: &mut MemoryImage, at_slot: usize, entries: &[[u8; ENTRY_BYTES]]) {
+        for (i, e) in entries.iter().enumerate() {
+            image.write(REGION_BASE + ((at_slot + i) * ENTRY_BYTES) as u64, e);
+        }
+    }
+
+    /// The listing ends at the first `0x00` entry, and what follows it is
+    /// residue, with the root region as its place.
+    #[test]
+    fn a_root_region_ends_at_a_zero_entry_and_keeps_what_follows_as_residue() {
+        let boot = region_boot(512);
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        write_region(
+            &mut image,
+            0,
+            &[
+                entry(b"TAPHFIX    ", ATTR_VOLUME_ID),
+                numbered(1),
+                numbered(2),
+                [0u8; ENTRY_BYTES],
+                numbered(3),
+            ],
+        );
+
+        let root = enumerate_root(&mut image, &boot, region_extent()).expect("reading");
+
+        assert_eq!(root.entries.len(), 3);
+        assert!(root.entries.iter().all(|e| e.place == Place::Root));
+        assert_eq!(root.entries[2].slot, 2);
+        assert_eq!(root.residue.len(), 1);
+        assert_eq!(root.residue[0].place, Place::Root);
+        assert_eq!(root.residue[0].slot, 4);
+        assert_eq!(
+            root.observations,
+            vec![DirectoryObservation::ContentAfterTerminator {
+                place: Place::Root,
+                first_slot: 4,
+                slots: 1,
+            }]
+        );
+        assert!(root.clusters.is_empty(), "a fixed region has no chain");
+        assert_eq!(
+            root.region,
+            Some(RootRegion {
+                first_sector: 81,
+                sectors: 32,
+                entries: 512
+            })
+        );
+    }
+
+    /// A full root has no terminator: the listing ends after the last of
+    /// `BPB_RootEntCnt` entries, and the bytes after the region are not read
+    /// as entries even where they look like some.
+    #[test]
+    fn a_root_region_ends_after_its_last_entry_where_there_is_no_terminator() {
+        let boot = region_boot(16);
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        let full: Vec<[u8; ENTRY_BYTES]> = (1..=16).map(numbered).collect();
+        write_region(&mut image, 0, &full);
+        // Sixteen entries fill the one sector. The next sector is the first
+        // of the data region's neighbour, and holds an entry that must not
+        // be listed.
+        write_region(&mut image, 16, &[numbered(17)]);
+
+        let root = enumerate_root(&mut image, &boot, region_extent()).expect("reading");
+
+        assert_eq!(root.entries.len(), 16);
+        assert_eq!(root.entries[15].slot, 15);
+        assert!(root.residue.is_empty());
+        assert!(root.observations.is_empty());
+    }
+
+    /// An entry count that does not fill its last sector reads the entries
+    /// and not the bytes after them.
+    #[test]
+    fn a_root_region_stops_at_its_entry_count_inside_a_sector() {
+        let boot = region_boot(20);
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        let full: Vec<[u8; ENTRY_BYTES]> = (1..=21).map(numbered).collect();
+        write_region(&mut image, 0, &full);
+
+        let root = enumerate_root(&mut image, &boot, region_extent()).expect("reading");
+
+        assert_eq!(root.entries.len(), 20, "the 21st slot is not an entry");
+    }
+
+    /// Evidence shorter than the region is an evidence error and not a panic.
+    #[test]
+    fn a_root_region_past_the_end_of_the_evidence_is_an_error() {
+        let boot = region_boot(512);
+        let mut image = MemoryImage::new(REGION_BASE + 100);
+
+        assert!(matches!(
+            enumerate_root(&mut image, &boot, region_extent()),
+            Err(DirectoryError::Evidence(_))
+        ));
+    }
+
+    /// Decision G, the listing half. A FAT12 or FAT16 entry's first cluster
+    /// is `DIR_FstClusLO` alone; a non-zero high word is an observation,
+    /// for a live entry and for a deleted one.
+    #[test]
+    fn a_fat16_entry_with_a_high_word_is_listed_by_its_low_word_and_observed() {
+        let boot = region_boot(512);
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        let mut live = numbered(1);
+        live[OFF_FST_CLUS_HI..OFF_FST_CLUS_HI + 2].copy_from_slice(&0x0003u16.to_le_bytes());
+        live[OFF_FST_CLUS_LO..OFF_FST_CLUS_LO + 2].copy_from_slice(&0x0007u16.to_le_bytes());
+        let mut gone = numbered(2);
+        gone[OFF_NAME] = NAME_DELETED;
+        gone[OFF_FST_CLUS_HI..OFF_FST_CLUS_HI + 2].copy_from_slice(&0x0001u16.to_le_bytes());
+        gone[OFF_FST_CLUS_LO..OFF_FST_CLUS_LO + 2].copy_from_slice(&0x0009u16.to_le_bytes());
+        write_region(&mut image, 0, &[live, gone, numbered(3)]);
+
+        let root = enumerate_root(&mut image, &boot, region_extent()).expect("reading");
+
+        match &root.entries[0].kind {
+            EntryKind::ShortName { first_cluster, .. } => assert_eq!(*first_cluster, 7),
+            other => panic!("expected a short name, got {other:?}"),
+        }
+        match &root.entries[1].kind {
+            EntryKind::Deleted {
+                was: DeletedKind::ShortName { first_cluster, .. },
+            } => assert_eq!(*first_cluster, 9),
+            other => panic!("expected a deleted short name, got {other:?}"),
+        }
+        assert_eq!(
+            root.observations,
+            vec![
+                DirectoryObservation::HighWordNotZero {
+                    place: Place::Root,
+                    slot: 0,
+                    high: 3,
+                    deleted: false,
+                },
+                DirectoryObservation::HighWordNotZero {
+                    place: Place::Root,
+                    slot: 1,
+                    high: 1,
+                    deleted: true,
+                },
+            ],
+            "the entry with a zero high word is not observed"
+        );
+    }
+
+    /// A FAT32 entry keeps both words: the same bytes read as FAT32 give a
+    /// first cluster of `(high << 16) | low`, as they did before.
+    #[test]
+    fn a_fat32_entry_keeps_its_high_word() {
+        let boot = boot(0);
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        let mut file = numbered(1);
+        file[OFF_FST_CLUS_HI..OFF_FST_CLUS_HI + 2].copy_from_slice(&0x0003u16.to_le_bytes());
+        file[OFF_FST_CLUS_LO..OFF_FST_CLUS_LO + 2].copy_from_slice(&0x0007u16.to_le_bytes());
+        image.write_cluster(2, &[file]);
+        image.write_fat(FAT0_BASE, 2, 0x0FFF_FFFF);
+
+        let root = enumerate_root(&mut image, &boot, extent()).expect("reading");
+
+        match &root.entries[0].kind {
+            EntryKind::ShortName { first_cluster, .. } => assert_eq!(*first_cluster, 0x0003_0007),
+            other => panic!("expected a short name, got {other:?}"),
+        }
+        assert!(root.observations.is_empty());
+    }
+
+    /// Observations print a cluster as they always did and name the region
+    /// for the root.
+    #[test]
+    fn observations_name_a_cluster_as_before_and_the_root_region_in_words() {
+        let in_cluster = DirectoryObservation::ContentAfterTerminator {
+            place: Place::Cluster(2),
+            first_slot: 5,
+            slots: 1,
+        };
+        let in_root = DirectoryObservation::ContentAfterTerminator {
+            place: Place::Root,
+            first_slot: 5,
+            slots: 1,
+        };
+
+        assert_eq!(
+            in_cluster.to_string(),
+            "cluster 2 holds content after the terminator: 1 slots from slot 5"
+        );
+        assert_eq!(
+            in_root.to_string(),
+            "root region holds content after the terminator: 1 slots from slot 5"
+        );
+    }
+
+    /// A FAT16 chain is walked at 16 bits: a link of `0xFFF8` ends it, and
+    /// `0xFFF7` is a bad cluster.
+    #[test]
+    fn a_fat16_chain_ends_at_0xfff8_and_refuses_0xfff7() {
+        let boot = region_boot(512);
+        // FAT 0 begins at sector 1; cluster n's entry is at byte 512 + 2n.
+        let fat0 = 512u64;
+        // The first data sector is 81 + 32 = 113; cluster 2 is there.
+        let cluster_at = |c: u64| (113 + (c - 2) * 4) * 512;
+
+        let mut good = MemoryImage::new(IMAGE_BYTES);
+        good.write(cluster_at(2), &numbered(1));
+        good.write(fat0 + 2 * 2, &0xFFF8u16.to_le_bytes());
+        let dir = enumerate_directory(&mut good, &boot, region_extent(), 2).expect("reading");
+        assert_eq!(dir.clusters, vec![2]);
+
+        let mut bad = MemoryImage::new(IMAGE_BYTES);
+        bad.write(cluster_at(2), &numbered(1));
+        bad.write(fat0 + 2 * 2, &0xFFF7u16.to_le_bytes());
+        assert!(matches!(
+            enumerate_directory(&mut bad, &boot, region_extent(), 2),
+            Err(DirectoryError::BadCluster { .. })
+        ));
     }
 }

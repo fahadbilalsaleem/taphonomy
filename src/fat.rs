@@ -280,6 +280,41 @@ pub(crate) mod tests {
         s
     }
 
+    /// A structurally valid FAT12 (`fat16` false) or FAT16 boot sector, laid
+    /// out as `mkfs.vfat` lays out the F1 fixtures: a FAT12 volume of 14,336
+    /// sectors with 3,569 clusters of four sectors and 12-sector FATs, a FAT16
+    /// one of 40,000 sectors with 9,971 clusters and 40-sector FATs, both with
+    /// a 512-entry root, a boot signature, a serial number and a label.
+    pub(crate) fn fat1216_sector(fat16: bool) -> Vec<u8> {
+        use crate::fat32::{OFF_BOOT_SIGNATURE_16, OFF_VOLUME_ID_16, OFF_VOLUME_LABEL_16};
+
+        let (reserved, total, fat_size, fs_type) = if fat16 {
+            (1u16, 40_000u16, 40u16, b"FAT16   ")
+        } else {
+            (4u16, 14_336u16, 12u16, b"FAT12   ")
+        };
+        let mut s = vec![0u8; VBR_SIZE];
+        s[OFF_JUMP] = 0xEB;
+        s[1] = 0x3C;
+        s[2] = 0x90;
+        s[OFF_OEM..OFF_OEM + 8].copy_from_slice(b"mkfs.fat");
+        s[OFF_BYTES_PER_SECTOR..OFF_BYTES_PER_SECTOR + 2].copy_from_slice(&512u16.to_le_bytes());
+        s[OFF_SECTORS_PER_CLUSTER] = 4;
+        s[OFF_RESERVED_SECTORS..OFF_RESERVED_SECTORS + 2].copy_from_slice(&reserved.to_le_bytes());
+        s[OFF_FAT_COUNT] = 2;
+        s[OFF_ROOT_ENTRY_COUNT..OFF_ROOT_ENTRY_COUNT + 2].copy_from_slice(&512u16.to_le_bytes());
+        s[OFF_TOTAL_SECTORS_16..OFF_TOTAL_SECTORS_16 + 2].copy_from_slice(&total.to_le_bytes());
+        s[OFF_MEDIA_DESCRIPTOR] = 0xF8;
+        s[OFF_FAT_SIZE_16..OFF_FAT_SIZE_16 + 2].copy_from_slice(&fat_size.to_le_bytes());
+        s[OFF_BOOT_SIGNATURE_16] = 0x29;
+        s[OFF_VOLUME_ID_16..OFF_VOLUME_ID_16 + 4].copy_from_slice(&0x1234_ABCDu32.to_le_bytes());
+        s[OFF_VOLUME_LABEL_16..OFF_VOLUME_LABEL_16 + 11].copy_from_slice(b"TAPHFIX    ");
+        s[0x36..0x36 + 8].copy_from_slice(fs_type);
+        s[OFF_SIGNATURE] = SIGNATURE[0];
+        s[OFF_SIGNATURE + 1] = SIGNATURE[1];
+        s
+    }
+
     #[test]
     fn fat32_is_identified_by_cluster_count() {
         let id = identify(&fat32_sector());

@@ -345,13 +345,17 @@ without a measurement that needs it.
 
 ---
 
-## FAT12 and FAT16 are identified and not analysed
+## FAT12 and FAT16 are listed and their deleted files are not assessed
 
 Every CFReDS FAT image carries a FAT12 or FAT16 partition and a FAT16
 partition beside its FAT32 one. EXP-0008 found ten of the fifteen
-deleted files on three of those images on partitions the tool identifies
-correctly and does not read. The report states each as a filesystem not
-analysed, so coverage is honest; reach is not.
+deleted files on three of those images on partitions the tool did not
+read. It now reads them (`ADR-0028` stage 2): the root region and every
+directory below it are listed, live and deleted. It does not yet assess or
+recover a deleted FAT12 or FAT16 file. The report states each as `NOT
+ASSESSED: FAT12/16 recovery is not implemented` and counts it, so coverage
+is honest and never `complete` for such a volume; reach is unchanged until
+recovery lands. FAT copies that disagree are not detected, as on FAT32.
 
 ---
 
@@ -381,8 +385,10 @@ crash; absence of a crash is not evidence that none exists.
 
 What remains uncovered:
 
-* FAT12, FAT16, GPT and NTFS have no target, because the crate does not
-  analyse them.
+* GPT and NTFS have no target, because the crate does not analyse them.
+  FAT12 and FAT16 are analysed now (`ADR-0028` stage 2) and no seed holds
+  a FAT12 or FAT16 volume, so `analyse_image` reaches their code only by
+  mutation.
 * The command line's rendering of the report in `src/main.rs` is reached
   by no target.
 * The seeds are fixtures and a few made volumes, so inputs far from them
@@ -563,8 +569,9 @@ a boot record and also lists one or more used entries, the run fails
 closed: it reports the sector as ambiguous, analyses nothing, and
 reports `coverage none`. That case is not measured on any public image.
 
-A FAT12, FAT16 or NTFS volume at sector 0 is identified and not
-analysed, as it is in a partition.
+An NTFS volume at sector 0 is identified and not analysed, as it is in a
+partition. A FAT12 or FAT16 volume there is read as one in a partition is,
+and its deleted files are not assessed.
 
 Where sector 0 lists no partition and carries a sign of a boot record
 that no filesystem identifies, the run fails closed in the same way

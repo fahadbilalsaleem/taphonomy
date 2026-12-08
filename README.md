@@ -75,8 +75,8 @@ the run its entry implies is half another, still-existing file; Taphonomy
 refused it where The Sleuth Kit's rule for passing over allocated clusters
 happened to reach the right one. Across the three images Taphonomy reached
 four of the fifteen deleted files and refused that one. The other ten sit
-on the FAT12 and FAT16 partitions each image carries, which it identifies
-and does not yet analyse.
+on the FAT12 and FAT16 partitions each image carries, which it now lists
+and does not yet recover from.
 
 For exFAT, `scripts/experiments/m15-acceptance.sh` runs Taphonomy with
 `--recover` on NIST's eleven MBR exFAT deleted-file-recovery images and
@@ -161,13 +161,15 @@ about the evidence and also exits 0.
 Taphonomy is early, and deliberately narrow.
 
 * FAT32 and exFAT are analysed and recovered from. FAT12 and FAT16 are
-  identified and not read; NTFS and TexFAT are identified and reported
-  as unsupported.
+  read and listed, and their deleted files are not yet assessed or
+  recovered: each is reported as not assessed and the run's coverage is
+  never complete for such a volume. NTFS and TexFAT are identified and
+  reported as unsupported.
 * It reads disk images, not physical devices, and only MBR and GPT
   partition tables with 512-byte sectors. A volume with no partition table
-  is read when sector 0 is a FAT32 or exFAT boot record that lists no
-  partition, as util-linux's libblkid decides; a sector 0 that is neither
-  a table nor a boot record, or is both, is not analysed, nor is one that
+  is read when sector 0 is a FAT12, FAT16, FAT32 or exFAT boot record that
+  lists no partition, as util-linux's libblkid decides; a sector 0 that is
+  neither a table nor a boot record, or is both, is not analysed, nor is one that
   lists no partition but carries a sign of a boot record no filesystem
   identifies, which may be a damaged volume (`ADR-0027`). A GPT with
   4096-byte logical blocks, or with no valid header, is not analysed.

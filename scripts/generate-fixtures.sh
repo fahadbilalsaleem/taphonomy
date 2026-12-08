@@ -65,6 +65,10 @@ require mrd "apt install mtools"
 require mdeltree "apt install mtools"
 require minfo "apt install mtools"
 require mshowfat "apt install mtools"
+require mdir "apt install mtools"
+require awk gawk
+require paste coreutils
+require seq coreutils
 require sha256sum coreutils
 require od coreutils
 require truncate coreutils
@@ -1575,6 +1579,382 @@ fixture_fat32_no_partition_table() {
 }
 
 # ---------------------------------------------------------------------------
+# FAT12 and FAT16 fixtures (ADR-0028).
+#
+#     Every 512-byte block of every file is one line, padded with spaces to
+#     511 bytes and a newline, reading
+#         TAPH-F1 <path> block <six digits>
+#     so a recovered file, or one recovered cluster, names its owner and its
+#     position. Every size is a multiple of 512, and only 8.3 names are
+#     written, so no long-name entry takes a slot.
+#
+#     Each fixture has a truth table: one row per directory entry the script
+#     created, in creation order, tab separated, with the columns
+#         path  kind  size  state  first  chain  data_intact
+#     `state` is live, deleted or replaced (a later write took the deleted
+#     entry's slot, so no entry remains); `chain` is what mshowfat printed
+#     straight after the write, before any deletion, as ranges; and
+#     `data_intact` is computed from the chains: yes only if no cluster of
+#     the chain was allocated to a file written later, live or deleted since.
+#     The tables are written to the directory named by FIXTURE_TRUTH_DIR,
+#     when it is set, and the tests carry them as constants; the table of a
+#     run is compared with those constants by the test
+#     fat1216_truth_tables_match_the_generator in tests/fat1216_listing.rs
+#     (run with FIXTURE_TRUTH_DIR set). The volume label entry, "." and ".."
+#     are not in a table.
+# ---------------------------------------------------------------------------
+
+# Writes the payload of a file to $2: $1 blocks of 512 bytes, each naming the
+# path $3 and its own number.
+fat1216_payload() {
+    local blocks="$1" out="$2" path="$3"
+    awk -v n="$blocks" -v p="$path" 'BEGIN {
+        for (b = 0; b < n; b++)
+            printf "%-511s\n", sprintf("TAPH-F1 %s block %06d", p, b)
+    }' > "$out"
+}
+
+# Starts the logs the truth table is made from, in the work directory $1.
+fat1216_begin() {
+    : > "$1/ops.tsv"
+    : > "$1/dels.txt"
+    : > "$1/repl.txt"
+}
+
+# The chain as mshowfat prints it, "<4> <6-7>" becoming "4,6-7", or "-" for an
+# empty file.
+fat1216_chain_of() {
+    local out
+    out="$(MTOOLS_SKIP_CHECK=1 mshowfat -i "$1" "::$2")"
+    case "$out" in
+        *'<'*) printf '%s\n' "${out#* }" | tr -d '<>' | tr ' ' ',' ;;
+        *)     printf -- '-\n' ;;
+    esac
+}
+
+# Writes a file of $4 blocks at $3, recording its chain at once: a deleted
+# file's chain cannot be asked for afterwards, its FAT entries being zero.
+# $1 is the work directory, $2 the image.
+fat1216_put_file() {
+    local work="$1" img="$2" path="$3" blocks="$4"
+    fat1216_payload "$blocks" "$work/payload" "$path"
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$img" "$work/payload" "::$path"
+    printf '%s\tF\t%d\t%s\n' "$path" $(( blocks * SECTOR )) \
+        "$(fat1216_chain_of "$img" "$path")" >> "$work/ops.tsv"
+}
+
+fat1216_put_dir() {
+    local work="$1" img="$2" path="$3"
+    MTOOLS_SKIP_CHECK=1 mmd -i "$img" "::$path"
+    printf '%s\tD\t0\t%s\n' "$path" "$(fat1216_chain_of "$img" "$path")" \
+        >> "$work/ops.tsv"
+}
+
+fat1216_del_file() {
+    local work="$1" img="$2" path="$3"
+    MTOOLS_SKIP_CHECK=1 mdel -i "$img" "::$path"
+    printf '%s\n' "$path" >> "$work/dels.txt"
+}
+
+# Records that a later write took the deleted entry's directory slot.
+fat1216_mark_replaced() {
+    printf '%s\n' "$2" >> "$1/repl.txt"
+}
+
+# Turns the logs into the truth table $2, if FIXTURE_TRUTH_DIR is set.
+# data_intact is computed here: a file's data is intact only if no cluster of
+# its chain appears in the chain of any file written after it.
+fat1216_truth() {
+    local work="$1" name="$2"
+    [ -n "${FIXTURE_TRUTH_DIR:-}" ] || return 0
+    mkdir -p "$FIXTURE_TRUTH_DIR"
+    awk -F'\t' -v OFS='\t' \
+        -v dels="$(paste -sd'|' "$work/dels.txt")" \
+        -v repl="$(paste -sd'|' "$work/repl.txt")" '
+    BEGIN {
+        n = split(dels, d, "|"); for (i = 1; i <= n; i++) isdel[d[i]] = 1
+        n = split(repl, r, "|"); for (i = 1; i <= n; i++) isrepl[r[i]] = 1
+        print "path", "kind", "size", "state", "first", "chain", "data_intact"
+    }
+    {
+        count++
+        path[count] = $1; kind[count] = $2; size[count] = $3; chain[count] = $4
+        if ($4 == "-") { first[count] = 0; next }
+        m = split($4, parts, ",")
+        for (k = 1; k <= m; k++) {
+            if (parts[k] ~ /-/) { split(parts[k], ab, "-"); lo = ab[1]; hi = ab[2] }
+            else { lo = parts[k]; hi = parts[k] }
+            if (k == 1) first[count] = lo
+            for (c = lo; c <= hi; c++) owns[count, c] = 1
+        }
+    }
+    END {
+        for (i = 1; i <= count; i++) {
+            intact = "yes"
+            if (chain[i] != "-") {
+                m = split(chain[i], parts, ",")
+                for (k = 1; k <= m && intact == "yes"; k++) {
+                    if (parts[k] ~ /-/) { split(parts[k], ab, "-"); lo = ab[1]; hi = ab[2] }
+                    else { lo = parts[k]; hi = parts[k] }
+                    for (c = lo; c <= hi && intact == "yes"; c++)
+                        for (j = i + 1; j <= count; j++)
+                            if ((j, c) in owns) { intact = "no"; break }
+                }
+            }
+            state = (path[i] in isrepl) ? "replaced" : \
+                    ((path[i] in isdel) ? "deleted" : "live")
+            print path[i], kind[i], size[i], state, first[i], chain[i], intact
+        }
+    }' "$work/ops.tsv" > "$FIXTURE_TRUTH_DIR/$name.truth.tsv"
+}
+
+# Reads a little-endian boot sector field at byte offset $2 of the volume
+# starting at byte $1, $3 bytes wide, from the image $4.
+fat1216_bpb() {
+    od -An -tu"$3" -j $(( $1 + $2 )) -N "$3" "$4" | tr -d ' '
+}
+
+# The number of data clusters, computed from the volume's own boot sector as
+# the specification's CountofClusters is.
+fat1216_cluster_count() {
+    local path="$1" vbr="$2" bps spc rsv nf re ts fsz
+    bps=$(fat1216_bpb "$vbr" 11 2 "$path"); spc=$(fat1216_bpb "$vbr" 13 1 "$path")
+    rsv=$(fat1216_bpb "$vbr" 14 2 "$path"); nf=$(fat1216_bpb "$vbr" 16 1 "$path")
+    re=$(fat1216_bpb "$vbr" 17 2 "$path");  ts=$(fat1216_bpb "$vbr" 19 2 "$path")
+    fsz=$(fat1216_bpb "$vbr" 22 2 "$path")
+    if [ "$ts" = 0 ]; then ts=$(fat1216_bpb "$vbr" 32 4 "$path"); fi
+    printf '%d\n' $(( (ts - rsv - nf * fsz - (re * 32 + bps - 1) / bps) / spc ))
+}
+
+# Writes a partitioned image with one partition at PART_START and one volume
+# in it.
+#   $1 path, $2 label-id, $3 image sectors, $4 FAT bits, $5 MBR type,
+#   $6 volume label or empty, then extra mkfs.vfat options.
+# --mbr=n prevents mkfs.vfat writing its own fake MBR over ours. The size
+# argument of mkfs.vfat is in 1 KiB blocks.
+fat1216_partitioned_volume() {
+    local path="$1" signature="$2" sectors="$3" bits="$4" ptype="$5" \
+        label="$6"
+    shift 6
+    blank_image "$path" "$sectors"
+
+    sfdisk --quiet --no-tell-kernel "$path" >/dev/null <<EOF
+label: dos
+label-id: ${signature}
+unit: sectors
+${path}1 : start=${PART_START}, size=$((sectors - PART_START)), type=${ptype}, bootable
+EOF
+
+    mkfs.vfat --invariant --mbr=n -F "$bits" ${label:+-n "$label"} "$@" \
+        --offset="$PART_START" "$path" \
+        $(( (sectors - PART_START) / 2 )) >/dev/null
+}
+
+# The layout fixtures 1, 2 and 6 share: three live files and one deleted file
+# in the root, a subdirectory with one live and one deleted file. Written in
+# an order that reuses no slot, so every deleted entry survives.
+fat1216_basic_layout() {
+    local work="$1" img="$2"
+    fat1216_begin "$work"
+    fat1216_put_file "$work" "$img" /LIVE1.TXT 3
+    fat1216_put_file "$work" "$img" /GONE1.TXT 5
+    fat1216_put_file "$work" "$img" /LIVE2.TXT 1
+    fat1216_put_file "$work" "$img" /LIVE3.TXT 6
+    fat1216_put_dir  "$work" "$img" /SUB
+    fat1216_put_file "$work" "$img" /SUB/KEEP.TXT 2
+    fat1216_put_file "$work" "$img" /SUB/GONE2.TXT 4
+    fat1216_del_file "$work" "$img" /GONE1.TXT
+    fat1216_del_file "$work" "$img" /SUB/GONE2.TXT
+}
+
+# ---------------------------------------------------------------------------
+# 31. FAT12 volume holding deleted entries in the root and a subdirectory.
+#
+#     The expected-success case for FAT12: 3569 clusters of four sectors, a
+#     fixed root of 512 slots, nothing reused, every deleted file's data
+#     still in place.
+# ---------------------------------------------------------------------------
+fixture_fat12_deleted() {
+    local path="$OUT_DIR/fat12-deleted.img" work
+    printf 'fat12-deleted.img\n'
+    work="$(mktemp -d)"
+    fat1216_partitioned_volume "$path" 0xfa731201 16384 12 1 "$FAT32_LABEL"
+    fat1216_basic_layout "$work" "${path}@@${VBR_OFFSET}"
+    fat1216_truth "$work" fat12-deleted
+    rm -rf "$work"
+    note "FAT12, root and subdirectory, two deleted files, none overwritten"
+}
+
+# ---------------------------------------------------------------------------
+# 32. The same layout on FAT16.
+#
+#     20 MiB, four-sector clusters (9699 of them), so the FAT entries are
+#     sixteen bits wide. Paired with fixture 31 so any difference in a result
+#     comes from the FAT width alone.
+# ---------------------------------------------------------------------------
+fixture_fat16_deleted() {
+    local path="$OUT_DIR/fat16-deleted.img" work
+    printf 'fat16-deleted.img\n'
+    work="$(mktemp -d)"
+    fat1216_partitioned_volume "$path" 0xfa731602 40960 16 4 "$FAT32_LABEL"
+    fat1216_basic_layout "$work" "${path}@@${VBR_OFFSET}"
+    fat1216_truth "$work" fat16-deleted
+    rm -rf "$work"
+    note "FAT16, the layout of fat12-deleted.img"
+}
+
+# ---------------------------------------------------------------------------
+# 33. FAT12 volume holding a deleted file whose clusters were not contiguous.
+#
+#     A, B and C are written in order and fill clusters 2 to 5 (A takes two).
+#     B is deleted. D, larger than B's one-cluster gap, is then written:
+#     mtools allocates the first free cluster each time, so D takes B's
+#     cluster 4 and continues at 6 and 7, past C. D is deleted. D's entry
+#     implies the run 4 to 6, which is wrong: cluster 5 is C's, live. And D's
+#     entry sits in B's old slot, so B's entry is gone and B's data in
+#     cluster 4 is D's. The chain of D is asserted from mshowfat.
+#
+#     No filler is needed here, unlike build_fragmented_volume's FAT32 case:
+#     mtools fills a freed cluster before it extends.
+# ---------------------------------------------------------------------------
+fixture_fat12_fragmented_deleted() {
+    local path="$OUT_DIR/fat12-fragmented-deleted.img" work
+    printf 'fat12-fragmented-deleted.img\n'
+    work="$(mktemp -d)"
+    fat1216_partitioned_volume "$path" 0xfa731203 16384 12 1 "$FAT32_LABEL"
+    local img="${path}@@${VBR_OFFSET}"
+
+    fat1216_begin "$work"
+    fat1216_put_file "$work" "$img" /A.TXT 8
+    fat1216_put_file "$work" "$img" /B.TXT 4
+    fat1216_put_file "$work" "$img" /C.TXT 4
+    expect_chain "$img" ::/B.TXT "::/B.TXT <4>"
+    fat1216_del_file "$work" "$img" /B.TXT
+    fat1216_put_file "$work" "$img" /D.TXT 12
+    expect_chain "$img" ::/D.TXT "::/D.TXT <4> <6-7>"
+    fat1216_mark_replaced "$work" /B.TXT
+    fat1216_del_file "$work" "$img" /D.TXT
+    fat1216_truth "$work" fat12-fragmented-deleted
+    rm -rf "$work"
+    note "D.TXT deleted, chain 4,6-7 around live C.TXT at 5, in B.TXT's slot"
+}
+
+# ---------------------------------------------------------------------------
+# 34. FAT16 volume whose fixed root directory is full.
+#
+#     Formatted with -r 64, and no volume label (a label would take a slot).
+#     mkfs.vfat 4.2 raises every -r from 1 to 64 to 64 (measured: -r 65 gives
+#     128), so 64 is the smallest root it makes, two sectors. Sixty-four
+#     one-block files fill every slot; five are then deleted, including the
+#     one in the last slot. The root is not a cluster chain: a reader must
+#     stop at the end of the region, not look for a terminator that is not
+#     there. A sixty-fifth write is asserted to fail, so the root really is
+#     full.
+# ---------------------------------------------------------------------------
+fixture_fat16_root_full() {
+    local path="$OUT_DIR/fat16-root-full.img" work i
+    printf 'fat16-root-full.img\n'
+    work="$(mktemp -d)"
+    fat1216_partitioned_volume "$path" 0xfa731604 40960 16 4 "" -r 64
+    local img="${path}@@${VBR_OFFSET}" slots
+    slots=$(fat1216_bpb "$VBR_OFFSET" 17 2 "$path")
+    if [ "$slots" != 64 ]; then
+        printf 'error: %s has %s root slots, expected 64\n' "$path" "$slots" >&2
+        exit 1
+    fi
+
+    fat1216_begin "$work"
+    for i in $(seq 1 64); do
+        fat1216_put_file "$work" "$img" "$(printf '/R%02d.TXT' "$i")" 1
+    done
+    fat1216_payload 1 "$work/payload" /R65.TXT
+    if MTOOLS_SKIP_CHECK=1 mcopy -i "$img" "$work/payload" ::/R65.TXT \
+        2>/dev/null; then
+        printf 'error: a sixty-fifth root entry was accepted\n' >&2
+        exit 1
+    fi
+    for i in 3 7 12 33 64; do
+        fat1216_del_file "$work" "$img" "$(printf '/R%02d.TXT' "$i")"
+    done
+    fat1216_truth "$work" fat16-root-full
+    rm -rf "$work"
+    note "sixty-four root slots all used, R03 R07 R12 R33 R64 deleted"
+}
+
+# ---------------------------------------------------------------------------
+# 35. FAT12 volume with the largest cluster count mkfs.vfat will make.
+#
+#     The specification makes a volume FAT12 when it has fewer than 4085
+#     clusters. Scanning mkfs.vfat -F 12 over sizes with -s 1, 2, 4, 8 and 16
+#     gives a largest count of 4083, reached with -s 2 and 4112 KiB (also with
+#     -s 8 and 16368 KiB); the next size is refused ("too small or too
+#     large"). The counts step in fours or so (4071, 4075, 4079, 4083 at
+#     -s 8), and 4084 is not among them for any of the five. The volume here
+#     is therefore 4083 clusters of two sectors, numbered 2 to 4084. The
+#     count is asserted from the boot sector.
+#
+#     LIVE.TXT takes cluster 2, FILL.BIN every cluster but the last three,
+#     and LAST.TXT the last three, clusters 4082 to 4084, then is deleted: a
+#     deleted file in the highest clusters the format can address.
+# ---------------------------------------------------------------------------
+fixture_fat12_boundary() {
+    local path="$OUT_DIR/fat12-boundary.img" work count free
+    printf 'fat12-boundary.img\n'
+    work="$(mktemp -d)"
+    fat1216_partitioned_volume "$path" 0xfa731205 $((PART_START + 8224)) 12 1 \
+        "$FAT32_LABEL" -s 2
+    local img="${path}@@${VBR_OFFSET}"
+    count="$(fat1216_cluster_count "$path" "$VBR_OFFSET")"
+    if [ "$count" != 4083 ]; then
+        printf 'error: boundary volume has %s clusters, expected 4083\n' \
+            "$count" >&2
+        exit 1
+    fi
+
+    fat1216_begin "$work"
+    fat1216_put_file "$work" "$img" /LIVE.TXT 2
+    # minfo prints "free clusters=" for FAT32 only, so the free space comes
+    # from mdir's last line. mdir groups the digits by locale; keeping only
+    # the digits makes the figure the same on every machine. Two sectors per
+    # cluster, so 1024 bytes and two blocks per cluster.
+    free="$(MTOOLS_SKIP_CHECK=1 mdir -i "$img" :: | grep 'bytes free' |
+        tr -dc '0-9')"
+    free=$(( free / (2 * SECTOR) ))
+    if [ "$free" != 4082 ]; then
+        printf 'error: %s free clusters, expected 4082\n' "$free" >&2
+        exit 1
+    fi
+    fat1216_put_file "$work" "$img" /FILL.BIN $(( (free - 3) * 2 ))
+    fat1216_put_file "$work" "$img" /LAST.TXT 6
+    expect_chain "$img" ::/LAST.TXT "::/LAST.TXT <4082-4084>"
+    fat1216_del_file "$work" "$img" /LAST.TXT
+    fat1216_truth "$work" fat12-boundary
+    rm -rf "$work"
+    note "4083 clusters, LAST.TXT deleted in clusters 4082 to 4084"
+}
+
+# ---------------------------------------------------------------------------
+# 36. FAT12 volume at sector 0, with no partition table.
+#
+#     Fixture 31's layout, formatted over the whole image. mkfs.vfat is NOT
+#     given --mbr=n here: on a regular file its default (auto) wrote nothing
+#     in bytes 446 to 509 of sector 0, which stay zero, so sector 0 is a
+#     volume boot record that also parses as an empty partition table (the
+#     same as fixture_fat32_no_partition_table, which does pass --mbr=n).
+# ---------------------------------------------------------------------------
+fixture_fat12_at_sector_0() {
+    local path="$OUT_DIR/fat12-at-sector-0.img" work
+    printf 'fat12-at-sector-0.img\n'
+    work="$(mktemp -d)"
+    blank_image "$path" 14336
+    mkfs.vfat --invariant -F 12 -n "$FAT32_LABEL" "$path" 7168 >/dev/null
+    fat1216_basic_layout "$work" "$path"
+    fat1216_truth "$work" fat12-at-sector-0
+    rm -rf "$work"
+    note "FAT12 at sector 0, fixture 31's layout, no --mbr=n"
+}
+
+# ---------------------------------------------------------------------------
 
 printf 'Generating fixtures in %s\n\n' "$OUT_DIR"
 
@@ -1610,6 +1990,12 @@ fixture_fat32_deleted_nested
 fixture_fat32_two_partitions
 fixture_mbr_truncated_last_partition
 fixture_fat32_no_partition_table
+fixture_fat12_deleted
+fixture_fat16_deleted
+fixture_fat12_fragmented_deleted
+fixture_fat16_root_full
+fixture_fat12_boundary
+fixture_fat12_at_sector_0
 
 # ---------------------------------------------------------------------------
 # The two exFAT images EXP-0009 measured.

@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use taphonomy::EvidenceFile;
-use taphonomy::fat32::{Fat32Error, Fat32Observation, parse_boot_sector};
+use taphonomy::fat32::{FatBootError, FatObservation, parse_boot_sector};
 use taphonomy::filesystem::{VBR_SIZE, VolumeExtent};
 use taphonomy::partition::{MbrPartition, PartitionTable, SECTOR_SIZE, parse_mbr};
 
@@ -68,7 +68,7 @@ fn extent_of(p: &MbrPartition) -> VolumeExtent {
 }
 
 /// Reads a partition's volume boot record and parses it as FAT32.
-fn parse_fixture(name: &str) -> Result<taphonomy::fat32::Fat32BootSector, Fat32Error> {
+fn parse_fixture(name: &str) -> Result<taphonomy::fat32::FatBootSector, FatBootError> {
     let (mut evidence, p) = open_first_partition(name);
 
     let mut vbr = [0u8; VBR_SIZE];
@@ -86,9 +86,12 @@ fn valid_fat32_volume_parses() {
 
     assert_eq!(boot.geometry.total_sectors, FIXTURE_TOTAL_SECTORS);
     assert_eq!(boot.geometry.cluster_count, FIXTURE_CLUSTER_COUNT);
-    assert_eq!(boot.root_cluster, 2);
-    assert_eq!(boot.fs_info_sector, 1);
-    assert_eq!(boot.backup_boot_sector, 6);
+    assert_eq!(boot.root_cluster(), Some(2));
+    let only = boot
+        .fat32
+        .expect("a FAT32 volume has the FAT32-only fields");
+    assert_eq!(only.fs_info_sector, 1);
+    assert_eq!(only.backup_boot_sector, 6);
     assert_eq!(boot.volume_id, Some(0x1234_abcd));
     assert_eq!(boot.volume_label.as_deref(), Some("TAPHFIX"));
 
@@ -116,7 +119,7 @@ fn valid_fat32_volume_parses() {
 fn volume_larger_than_its_partition_is_refused() {
     assert_eq!(
         parse_fixture("fat32-oversized-volume.img"),
-        Err(Fat32Error::VolumeExceedsExtent {
+        Err(FatBootError::VolumeExceedsExtent {
             declared_sectors: 200_000,
             extent_sectors: FIXTURE_TOTAL_SECTORS,
         }),
@@ -135,7 +138,7 @@ fn hidden_sector_disagreement_is_reported() {
     assert_eq!(boot.hidden_sectors, 9999);
     assert!(
         boot.observations
-            .contains(&Fat32Observation::HiddenSectorsDisagree {
+            .contains(&FatObservation::HiddenSectorsDisagree {
                 declared: 9999,
                 actual: 2048,
             }),
@@ -148,7 +151,7 @@ fn hidden_sector_disagreement_is_reported() {
 fn root_cluster_outside_the_data_region_is_refused() {
     assert_eq!(
         parse_fixture("fat32-bad-root-cluster.img"),
-        Err(Fat32Error::InvalidRootCluster {
+        Err(FatBootError::InvalidRootCluster {
             cluster: 1,
             cluster_count: FIXTURE_CLUSTER_COUNT,
         })
@@ -160,7 +163,7 @@ fn root_cluster_outside_the_data_region_is_refused() {
 #[test]
 fn fat_too_small_for_its_clusters_is_refused() {
     match parse_fixture("fat32-undersized-fat.img") {
-        Err(Fat32Error::FatTooSmall {
+        Err(FatBootError::FatTooSmall {
             fat_bytes,
             required_bytes,
         }) => {
@@ -188,7 +191,7 @@ fn declared_partition_type_does_not_affect_parsing() {
         .expect("the volume is FAT32 regardless of what the entry claims");
 
     assert_eq!(boot.geometry.total_sectors, FIXTURE_TOTAL_SECTORS);
-    assert_eq!(boot.root_cluster, 2);
+    assert_eq!(boot.root_cluster(), Some(2));
 }
 
 /// An unformatted partition must be refused, never parsed optimistically.
@@ -196,7 +199,7 @@ fn declared_partition_type_does_not_affect_parsing() {
 fn unformatted_partition_is_not_fat32() {
     assert_eq!(
         parse_fixture("mbr-four-partitions.img"),
-        Err(Fat32Error::NotFat32 { identified: None })
+        Err(FatBootError::NotFat { identified: None })
     );
 }
 

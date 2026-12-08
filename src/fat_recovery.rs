@@ -53,7 +53,7 @@ use crate::fat_claims::{Claims, Rival};
 use crate::fat_directory::{
     DeletedKind, DirectoryError, Entry, EntryKind, FatWidth, cluster_offset, read_fat_entry,
 };
-use crate::fat32::Fat32BootSector;
+use crate::fat32::FatBootSector;
 use crate::filesystem::VolumeExtent;
 
 pub use crate::extraction::{Destination, Extraction, Output};
@@ -205,7 +205,7 @@ enum Eligibility {
 /// Reads no evidence. The answer is a function of the entry and the volume's
 /// geometry, so a wrong answer here is a wrong answer about arithmetic and
 /// not about what is on the disk.
-fn eligibility(entry: &Entry, listing: Listing, boot: &Fat32BootSector) -> Option<Eligibility> {
+fn eligibility(entry: &Entry, listing: Listing, boot: &FatBootSector) -> Option<Eligibility> {
     let refuse = |reason| Some(Eligibility::Refused(reason));
 
     let (directory, first_cluster, file_size) = match (&entry.kind, listing) {
@@ -277,6 +277,24 @@ fn eligibility(entry: &Entry, listing: Listing, boot: &Fat32BootSector) -> Optio
     }))
 }
 
+/// Why an entry's fields locate no content, where they do not.
+///
+/// `None` where the entry is not asked about or implies a run. Reads no
+/// evidence, as [`eligibility`] reads none: `ADR-0028` stage 2 uses it for
+/// FAT12 and FAT16 volumes, whose entries are listed and not assessed, so
+/// that an entry FAT32 would report as having no content is reported so
+/// there too.
+pub(crate) fn ineligible(
+    entry: &Entry,
+    listing: Listing,
+    boot: &FatBootSector,
+) -> Option<Ineligible> {
+    match eligibility(entry, listing, boot) {
+        Some(Eligibility::Refused(reason)) => Some(reason),
+        Some(Eligibility::Run(_)) | None => None,
+    }
+}
+
 /// The run an entry implies, whatever the FAT says of it.
 ///
 /// `None` where the entry is not asked about or implies no run, for the
@@ -286,7 +304,7 @@ fn eligibility(entry: &Entry, listing: Listing, boot: &Fat32BootSector) -> Optio
 pub(crate) fn implied_run(
     entry: &Entry,
     listing: Listing,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
 ) -> Option<ClusterRun> {
     match eligibility(entry, listing, boot) {
         Some(Eligibility::Run(run)) => Some(run),
@@ -488,7 +506,7 @@ impl std::error::Error for RecoveryError {
 /// has claimed those clusters since the entry was deleted.
 pub fn assess<R: EvidenceReader>(
     entry: &Entry,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     reader: &mut R,
 ) -> Result<Option<Assessment>, RecoveryError> {
@@ -502,7 +520,7 @@ pub fn assess<R: EvidenceReader>(
 pub fn assess_listed<R: EvidenceReader>(
     entry: &Entry,
     listing: Listing,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     reader: &mut R,
 ) -> Result<Option<Assessment>, RecoveryError> {
@@ -523,7 +541,7 @@ pub fn assess_listed<R: EvidenceReader>(
 pub fn assess_claimed<R: EvidenceReader>(
     entry: &Entry,
     listing: Listing,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     reader: &mut R,
     claims: &Claims,
@@ -597,7 +615,7 @@ pub fn assess_claimed<R: EvidenceReader>(
 /// which is what makes the written file comparable to the digest.
 pub fn extract<R: EvidenceReader>(
     found: &UnallocatedRun,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     reader: &mut R,
     destination: Option<Destination<'_>>,
@@ -634,7 +652,7 @@ pub fn extract<R: EvidenceReader>(
 /// partial file before propagating it.
 fn stream<R: EvidenceReader>(
     found: &UnallocatedRun,
-    boot: &Fat32BootSector,
+    boot: &FatBootSector,
     extent: VolumeExtent,
     reader: &mut R,
     buffer: &mut [u8],
@@ -697,13 +715,13 @@ mod tests {
     }
 
     /// A parsed boot sector for the synthetic volume, with mirroring on.
-    fn boot() -> Fat32BootSector {
+    fn boot() -> FatBootSector {
         boot_flags(0)
     }
 
     /// A parsed boot sector for the synthetic volume with the given
     /// `BPB_ExtFlags`.
-    fn boot_flags(ext_flags: u16) -> Fat32BootSector {
+    fn boot_flags(ext_flags: u16) -> FatBootSector {
         use crate::fat32::{
             OFF_BACKUP_BOOT_SECTOR, OFF_EXT_FLAGS, OFF_FS_INFO_SECTOR, OFF_ROOT_CLUSTER,
             parse_boot_sector,
@@ -1008,7 +1026,7 @@ mod tests {
     }
 
     /// Reads an assessment that must exist and must not fail.
-    fn assessed(entry: &Entry, boot: &Fat32BootSector, image: &mut MemoryImage) -> Assessment {
+    fn assessed(entry: &Entry, boot: &FatBootSector, image: &mut MemoryImage) -> Assessment {
         assess(entry, boot, extent(), image)
             .expect("no read in these fixtures runs past the end")
             .expect("the entry is a deleted file")
@@ -1277,11 +1295,7 @@ mod tests {
 
     /// An `UnallocatedRun` obtained the only way there is: by assessing an
     /// entry against a FAT that reports every cluster free.
-    fn recoverable(
-        entry: &Entry,
-        boot: &Fat32BootSector,
-        image: &mut MemoryImage,
-    ) -> UnallocatedRun {
+    fn recoverable(entry: &Entry, boot: &FatBootSector, image: &mut MemoryImage) -> UnallocatedRun {
         match assessed(entry, boot, image) {
             Assessment::Recoverable(found) => found,
             other => panic!("expected Recoverable, got {other:?}"),

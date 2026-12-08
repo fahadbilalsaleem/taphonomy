@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use taphonomy::EvidenceFile;
 use taphonomy::fat_directory::{DeletedKind, Entry, EntryKind, enumerate_root};
 use taphonomy::fat_recovery::{Assessment, Ineligible, assess, extract};
-use taphonomy::fat32::{Fat32BootSector, parse_boot_sector};
+use taphonomy::fat32::{FatBootSector, parse_boot_sector};
 use taphonomy::filesystem::{VBR_SIZE, VolumeExtent};
 use taphonomy::hash::{Sha256Digest, hash_reader};
 use taphonomy::partition::{PartitionTable, SECTOR_SIZE, parse_mbr};
@@ -81,7 +81,7 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// Opens a fixture and parses its first partition's boot sector.
-fn open_volume(name: &str) -> (EvidenceFile, Fat32BootSector, VolumeExtent) {
+fn open_volume(name: &str) -> (EvidenceFile, FatBootSector, VolumeExtent) {
     let mut evidence = EvidenceFile::open(fixture(name)).expect("opening fixture");
     let sectors = evidence.reported_size() / SECTOR_SIZE as u64;
 
@@ -194,7 +194,7 @@ fn digest_of(bytes: &[u8]) -> Sha256Digest {
 }
 
 /// The entries of a fixture's root directory, in slot order.
-fn entries(name: &str) -> (EvidenceFile, Fat32BootSector, VolumeExtent, Vec<Entry>) {
+fn entries(name: &str) -> (EvidenceFile, FatBootSector, VolumeExtent, Vec<Entry>) {
     let (mut evidence, boot, extent) = open_volume(name);
     let root = enumerate_root(&mut evidence, &boot, extent).expect("enumerating");
     (evidence, boot, extent, root.entries)
@@ -885,8 +885,11 @@ fn a_volume_with_no_backup_boot_sector_has_the_layout_mkfs_wrote() {
     assert_eq!(le16(&vbr, 48), 1, "BPB_FSInfo, written by mkfs.vfat");
     assert_eq!(le16(&vbr, 50), 0, "BPB_BkBootSec, written by mkfs.vfat");
 
-    assert_eq!(boot.fs_info_sector, 1);
-    assert_eq!(boot.backup_boot_sector, 0, "the raw value is kept");
+    let only = boot
+        .fat32
+        .expect("a FAT32 volume has the FAT32-only fields");
+    assert_eq!(only.fs_info_sector, 1);
+    assert_eq!(only.backup_boot_sector, 0, "the raw value is kept");
 
     // With 32 reserved sectors the data region would start 30 sectors later,
     // so a cluster number copied from another fixture would address the
@@ -914,7 +917,7 @@ fn a_file_is_recovered_from_a_volume_with_no_backup_boot_sector() {
 
     let content = no_backup_content();
     let cluster_bytes = boot.geometry.cluster_bytes() as usize;
-    let first_cluster = boot.root_cluster + 1;
+    let first_cluster = boot.root_cluster().expect("a FAT32 root is a cluster") + 1;
     let (entry_cluster, entry_size) = deleted_short(&entries[1]);
 
     assert_eq!(entry_cluster, first_cluster);

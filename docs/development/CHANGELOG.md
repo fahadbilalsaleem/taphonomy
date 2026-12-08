@@ -18,6 +18,33 @@ history.
   and recovered file name is as it was. `read_fat_entry` takes a
   `fat_directory::FatWidth`, and every caller passes the FAT32 width: FAT12
   and FAT16 are not yet read.
+- FAT12 and FAT16 volumes are analysed and listed (`ADR-0028` stage 2). A
+  partition or a sector-0 volume of those types is no longer counted as a
+  filesystem not analysed: its fixed root region and every directory below
+  it are read, live and deleted entries are reported, and deleted
+  directories and orphans are walked as on FAT32. The first cluster of a
+  FAT12 or FAT16 entry is `DIR_FstClusLO` alone, and a non-zero high word
+  is reported. A boot sector whose root entry count or 16-bit FAT size is
+  zero is refused.
+- **No deleted FAT12 or FAT16 file is assessed or recovered yet.** Each
+  deleted file entry that implies a run is reported `NOT ASSESSED: FAT12/16
+  recovery is not implemented` and counted in `entries not assessed`, so a
+  FAT12 or FAT16 volume with a deleted file reports `coverage incomplete`,
+  never `complete`. `--recover` writes nothing from those volumes.
+- Library API (`ADR-0028` stage 2): `fat32::Fat32BootSector` is
+  `FatBootSector`, with a `width`, a `root: RootLocation` (a cluster chain
+  or a fixed region) and the FAT32-only fields in `fat32: Option<Fat32Only>`
+  (`root_cluster()` replaces the field); `Fat32Error` is `FatBootError`
+  (`NotFat32` is `NotFat`, and `InvalidField` names the volume's own
+  `filesystem`, so a FAT32 refusal prints as it did); `Fat32Observation` is
+  `FatObservation`. `fat_directory::DirectoryObservation`'s `cluster` is
+  `place: Place`, and `HighWordNotZero` is new; `Directory` has a
+  `region: Option<RootRegion>`; `enumerate_region` reads a fixed root;
+  `FatWidth::fat_bytes` is new. `analysis::Event::Fat1216NotAssessed` and
+  `RunCounts::fat1216_not_assessed` are new. The report prints a FAT12 or
+  FAT16 volume's `root region` where a FAT32 volume's root cluster, backup
+  boot sector and FAT mirroring are; a root-region entry's position is
+  `root s<slot>`.
 
 ## 0.3.1 - 2026-12-08
 

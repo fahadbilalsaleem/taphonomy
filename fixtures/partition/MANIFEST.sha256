@@ -1,4 +1,10 @@
 26c541d4b036deb75674ede096e176438532f0b1a2b2b02eee4db18c4b3d7566  ./bad-signature.img
+5daa7f6a01d8fc645fda368b180722c0db86f055e29d3f4a6d44966eb0f4a0aa  ./fat12-at-sector-0.img
+b8da077a624896b6c885b7204a3cad1da5806d3459b679a49093a07f9b85f8ef  ./fat12-boundary.img
+8dedcbb9c525c28e1d2c59303f094b200fd445acbc74fb5f4004d0c4cd3ac7aa  ./fat12-deleted.img
+11810ef92d14f1e477e6fb5f4dde98781736f0ca511664d9f60bb83aff5e4509  ./fat12-fragmented-deleted.img
+2c4e6fe62876bcb0e7950afcb5b8207087ffddf48b9d2108c7cc7fd6d4fb53a2  ./fat16-deleted.img
+bd8ded3d7e07128910aabec7a58f754a06b45dd3ca911c5e08bba4fb8759692b  ./fat16-root-full.img
 ba4f1f20853b3c9ceda0eae503346bf3eb4dd02f93b52a00285b785fac33cccc  ./fat32-bad-root-cluster.img
 230b8a2505a1a776776d192ed5e226db0aa9aff480cbcbf37ba0e3b40d92bce8  ./fat32-deleted-entries.img
 2aed7776591e8be1ac83fd804706bfe91ec798a3d1bf53228d55ce2b30cf5935  ./fat32-deleted-nested.img
