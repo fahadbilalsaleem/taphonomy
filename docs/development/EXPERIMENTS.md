@@ -3654,3 +3654,116 @@ written over 200, not checked file by file.
 
 With the binary of `fe59097` (`ADR-0026`), the same scorer gives 860
 right, 80 wrong and 652 refused on these cards: the figures P-all gave.
+
+---
+
+## EXP-0014: Skipping allocated clusters, as The Sleuth Kit does
+
+**Date:** 2026-12-08 (scored and recorded)
+**Milestone:** FAT12 and FAT16 (`ADR-0028`); informs its Decision H
+**Related:** `ADR-0010` Decision C; `ADR-0026`; EXP-0008; EXP-0013 and
+its Appendix A
+
+---
+
+### Question
+
+When a deleted FAT file's implied contiguous run crosses an allocated
+cluster, Taphonomy refuses it (`ADR-0010`). The Sleuth Kit instead takes
+free clusters onward from the first, skipping allocated ones, until the
+size is covered. On CFReDS' `dfr-02` that recovers two fragmented FAT16
+files right that Taphonomy refuses. Is skipping right in general, and
+what does it cost in wrong files?
+
+### Hypothesis
+
+From the `ADR-0028` draft of 2026-12-08, written before the cards were
+scored: skipping "guesses where every fragment after the first lies", so
+where a run is broken it recovers right and wrong files in proportions
+the writer's allocation decides, among them wrong files the contiguity
+rule refuses.
+
+### Input
+
+`EXP-0013`'s 400 cards, every block of every file tagged with its card,
+file and block: the 160 FAT32 cards FatFs wrote (two allocators, first
+and next) and the 80 mtools wrote (its Appendix A); 4,504 deleted files.
+The Sleuth Kit 4.12.1 (`icat -r`); Taphonomy 0.3.1 (`5b7b907`, release
+binary sha256
+`43df0e2055857105defb9ba0844e4e2649c672483f0c28d968eb3d8335d105bf`).
+
+### Method
+
+`scripts/experiments/exp-0013-score.py` judges Taphonomy's recovery of
+each deleted file, as in `EXP-0013`.
+`scripts/experiments/exp-0014-skip-rule.py` writes The Sleuth Kit's rule
+down (the first cluster must be free; free
+clusters onward are taken, allocated ones skipped, until the size is
+covered), applies it to each card's final FAT, and checks its bytes
+against `icat -r` and its sectors against `istat` for every entry; it
+judges each as the scorer does. `scripts/experiments/exp-0014-compare.py`
+joins the two by card and path and prints the tables below.
+
+### Expected result
+
+The rule written down agrees with `icat -r` on every entry; skipping
+recovers more right files than the contiguity rule and more wrong ones.
+
+### Actual result
+
+The rule agrees with `icat -r` and `istat` on every entry of both sets
+(0 problem lines on 160 and on 80 cards). Over all 4,504 deleted files:
+
+| rule | right | wrong | refused or nothing |
+| --- | --- | --- | --- |
+| Taphonomy 0.3.1 | 3120 | 128 | 1256 |
+| The Sleuth Kit `icat -r` | 3752 | 744 | 8 |
+
+By writer, Taphonomy then The Sleuth Kit: FatFs first 860/48/548 and
+1164/292/0; FatFs next 1400/0/56 and 1424/32/0; mtools 860/80/652 and
+1164/420/8.
+
+The two never judge a file Taphonomy recovers differently. All 1,248
+files they judge differently are files Taphonomy refuses, and The Sleuth
+Kit recovers 632 of them right and 616 wrong.
+
+### Conclusion
+
+Skipping allocated clusters recovers 632 more right files than refusing,
+and 616 more wrong ones: where the contiguity rule refuses, skipping is
+right about half the time and wrong the other half. Taphonomy's refusals
+mark the files on which no rule tried here can be trusted. `ADR-0028`
+keeps refusing for FAT12 and FAT16, as for FAT32.
+
+### Limits
+
+* FAT32 cards only; FAT12 and FAT16 use the same rule unchanged
+  (`ADR-0028` Decision H), and their own benchmark is in `ADR-0028`'s
+  acceptance.
+* Two writers. No real device's allocator.
+* That `icat -r` returns only the first cluster when that cluster is
+  allocated is observed on 16 entries, not read from The Sleuth Kit's
+  source.
+
+### Next action
+
+Not measured: skipping combined with `ADR-0026`'s shared-run refusal, or
+skipping only to clusters no listed entry claims; either might recover
+some of the 632 without the 616.
+
+### Reproducing
+
+From the repository root; `BIN` is the 0.3.1 release binary,
+`FATFS_CARDS` a folder holding the 160 FatFs `*fat32*` cards (`.img` and
+`.truth.tsv`) of `exp-0013-run.sh`, `MTOOLS_CARDS` the 80 cards of
+`exp-0013-mtools-cards.py`, `OUT` a new folder:
+
+```text
+python3 -I scripts/experiments/exp-0013-score.py $BIN $FATFS_CARDS $OUT/tap-fatfs
+python3 -I scripts/experiments/exp-0013-score.py $BIN $MTOOLS_CARDS $OUT/tap-mtools
+python3 -I scripts/experiments/exp-0014-skip-rule.py $FATFS_CARDS $OUT/skip-fatfs.tsv $OUT/wrong-fatfs
+python3 -I scripts/experiments/exp-0014-skip-rule.py $MTOOLS_CARDS $OUT/skip-mtools.tsv $OUT/wrong-mtools
+python3 -I scripts/experiments/exp-0014-compare.py scripts/experiments/exp-0013-score.py $BIN \
+    FatFs $FATFS_CARDS $OUT/tap-fatfs $OUT/skip-fatfs.tsv \
+    mtools $MTOOLS_CARDS $OUT/tap-mtools $OUT/skip-mtools.tsv
+```

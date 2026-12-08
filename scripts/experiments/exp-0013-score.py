@@ -58,9 +58,15 @@ def expected_bytes(card, tag, size):
 RE_ROOT_CLUSTER = re.compile(r'^\s+root cluster\s+(\d+)')
 RE_DIR = re.compile(r'^\s+directory (/\S*)\s*$')
 RE_DIRENT = re.compile(r'^\s+c(\d+) s(\d+)\s+directory\s+(\S+)\s+cluster (\d+)')
-RE_FAT_DELETED = re.compile(r'^\s+c(\d+) s(\d+)\s+deleted\s+file, (\d+) bytes, cluster (\d+)')
-RE_FAT_OTHER = re.compile(r'^\s+c(\d+) s(\d+)\s+deleted\b')
-RE_RUN = re.compile(r'^\s+c(\d+) s(\d+)\s+run (\d+)-(\d+), (\d+) bytes, (.*)$')
+# ADR-0028 Appendix A: a FAT12 or FAT16 root-region entry is `root s<slot>`; group 1 is then None and
+# its place is 0 (no directory cluster is 0), which `place()` returns.
+RE_FAT_DELETED = re.compile(r'^\s+(?:c(\d+)|root) s(\d+)\s+deleted\s+file, (\d+) bytes, cluster (\d+)')
+RE_FAT_OTHER = re.compile(r'^\s+(?:c(\d+)|root) s(\d+)\s+deleted\b')
+RE_RUN = re.compile(r'^\s+(?:c(\d+)|root) s(\d+)\s+run (\d+)-(\d+), (\d+) bytes, (.*)$')
+
+
+def place(group):
+    return int(group) if group else 0
 RE_EX_DELETED = re.compile(r'^\s+c(\d+) s(\d+)\s+(\S.*?)\s{2,}(REFUSED.*|cluster (\d+), (\d+) bytes, (.*))$')
 RE_WRITTEN = re.compile(r'^\s+written (\S+)')
 RE_COVERAGE = re.compile(r'^coverage\s+(.*)$')
@@ -96,13 +102,13 @@ def parse_report(text):
                 dirmap[int(m.group(4))] = cur_dir.rstrip('/') + '/' + m.group(3)
             continue
         if (m := RE_FAT_DELETED.match(line)):
-            last = dict(pos=(int(m.group(1)), int(m.group(2))), dir=cur_dir, name=None,
+            last = dict(pos=(place(m.group(1)), int(m.group(2))), dir=cur_dir, name=None,
                         first=int(m.group(4)), size=int(m.group(3)), run=None,
                         reason='no run line', written=None, dircluster=None)
             entries.append(last)
             continue
         if (m := RE_RUN.match(line)):
-            pos = (int(m.group(1)), int(m.group(2)))
+            pos = (place(m.group(1)), int(m.group(2)))
             e = next((x for x in entries if x['pos'] == pos and x['name'] is None), None)
             if e is None:
                 notes.append(f'run line without an entry: {line.strip()}')
@@ -159,7 +165,7 @@ def map_entries(entries, truth, fails, card):
             cand = [r for r in cand if (e['first'] is None or r['chain'][:1] == [e['first']])
                     and (e['size'] is None or r['size'] == e['size'])]
         if len(cand) != 1 or id(cand[0]) in used:
-            fails.append(f'FAIL {card}: extra entry c{e["pos"][0]} s{e["pos"][1]} '
+            fails.append(f'FAIL {card}: extra entry {"root" if e["pos"][0] == 0 else "c" + str(e["pos"][0])} s{e["pos"][1]} '
                          f'dir={e["dir"]} name={e["name"]} cluster={e["first"]} size={e["size"]}: '
                          f'{len(cand)} truth rows match' + (', already taken' if cand and id(cand[0]) in used else ''))
             pairs.append((e, None))
@@ -220,7 +226,7 @@ def score_card(binary, cards_dir, outdir, name, plant=None):
     fs = name.split('-')[1]
     if status[0] != '0':
         fails.append(f'FAIL {name}: exit status {status[0]}')
-    if fs == 'fat32' and coverage != 'complete':
+    if fs in ('fat32', 'fat16', 'fat12') and coverage != 'complete':
         fails.append(f'FAIL {name}: coverage {coverage!r}')
     pairs, missed = map_entries(entries, truth, fails, name)
     flip = [plant == 'a']

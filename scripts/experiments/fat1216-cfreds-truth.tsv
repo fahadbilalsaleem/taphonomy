@@ -1,0 +1,11 @@
+image	partition	first_cluster	size	sha256	path
+dfr-01-fat.dd	1	4	712	4e702807bc5b05dad17efec95a05e89f6779c36e42f650aa1b844918ace69a1f	/_BEID.TXT
+dfr-01-fat.dd	2	4	712	0bdd52906bbf8b217b1c78f1550038623e18b2ce6343df82ddb1711e69ea4d78	/Betelgeuse.txt
+dfr-02-fat.dd	1	5	4096	4878e0e10399f32c4408733176094475cd114fbd3d879e59d3a1eb1718c89941	/_BEID.TXT
+dfr-02-fat.dd	2	5	4096	871ba6ac353272c52b51ef7c39d16b77e9366ab06f5a1733307c46a814089028	/Betelgeuse.txt
+dfr-11-fat.dd	1	18	8192	9a78b3451f43fc414497a3c8174665bb1299027c3c88c89fb523e656724185df	/Auriga/Capella.txt
+dfr-11-fat.dd	1	22	8192	ce6ef1d9284ebb5279812048f0b069639ed088f479f34018ed824fc2dbea183c	/Auriga/Maaz.txt
+dfr-11-fat.dd	1	26	8192	8d5ee7e018bfeeb28bb792083eb8619c75b056945019c89827c5fcccb2ba5780	/Auriga/Sadatoni.txt
+dfr-11-fat.dd	2	54	8192	a765cf10d8654ce90e9c1b787fea8aca4075d7626ba7de3189c10ae2e95205e2	/Draco/Rastaban.txt
+dfr-11-fat.dd	2	70	8192	ae6c6d1466b5b97610ce2ac145b51654beea186b57cb03375cc64e8ebfd4a38d	/Draco/Thuban.txt
+dfr-11-fat.dd	2	86	8192	d7b36d6e76b9a3a853f97fbf73b4648fda1d3ffc38dff7d7e6294f7e372329af	/Draco/Tyl.txt

@@ -2,8 +2,11 @@
 """exp-0013-mtools-cards.py: benchmark D, second writer. Builds FAT32 cards with mtools and
 their ground truth, for EXP-0013 Appendix A (ADR-0026).
 
-Usage: exp-0013-mtools-cards.py OUTDIR
+Usage: exp-0013-mtools-cards.py [--fat 12|16|32] OUTDIR
   OUTDIR  created here; an existing OUTDIR is refused. The only place written.
+  --fat   the FAT type of every card (default 32, which gives the cards this script always
+          gave, byte for byte). 16 and 12 use the geometries of GEOMS_BY_FAT; a scenario that
+          cannot fit a volume is skipped, with the reason printed (ADR-0028 Appendix A).
 
 For each scenario x geometry x clock (10 x 2 x 4 = 80 cards) it writes, in the formats
 of exp-0013-cards.py,
@@ -36,6 +39,16 @@ TIMEOUT = 300  # seconds for one mtools or mkfs call; a chosen bound, not a spec
 # (fs, MiB, cluster bytes, mkfs.vfat sectors per cluster). 4 KiB clusters need 288 MiB:
 # FAT32 needs at least 65,525 clusters.
 GEOMS = [(64, 512, 1), (288, 4096, 8)]
+# ADR-0028 Appendix A. The specification types a volume by its cluster count: FAT12 below 4,085, FAT16
+# from 4,085 to 65,524, FAT32 from 65,525. Each geometry below is kept at least MARGIN
+# clusters from the boundary of its type, and its cluster count is computed from the boot
+# sector after mkfs.vfat (printed, and a FAIL if outside). FAT16: 30 MiB of 512-byte
+# clusters (about 61,000, under 65,524 which is 32 MiB) and 64 MiB of 4 KiB clusters
+# (about 16,000). FAT12: 2 MiB of 512-byte clusters (about 4,040, the most mkfs.vfat makes
+# under the boundary in whole MiB) and 15 MiB of 4 KiB clusters (about 3,800).
+GEOMS_BY_FAT = {32: GEOMS, 16: [(30, 512, 1), (64, 4096, 8)], 12: [(2, 512, 1), (15, 4096, 8)]}
+MARGIN = 16
+FAT = 32  # set from --fat in main(); the type of every card of this run
 CLOCKS = ['mono', 'back', 'frozen', 'zero']
 T0 = datetime.datetime(2020, 1, 1, 0, 0, 0)
 FAT_EPOCH = datetime.datetime(1980, 1, 1, 0, 0, 0)  # the earliest time FAT stores
@@ -189,12 +202,26 @@ class Volume:
         with open(img, 'rb') as fh:
             boot = fh.read(512)
             bps, self.k, res, nf = struct.unpack_from('<HBHB', boot, 11)
-            fsz, = struct.unpack_from('<I', boot, 36)
-            self.root, = struct.unpack_from('<I', boot, 44)
+            rootents, = struct.unpack_from('<H', boot, 17)
+            fsz, = struct.unpack_from('<H', boot, 22)
+            if FAT == 32:
+                fsz, = struct.unpack_from('<I', boot, 36)
+                self.root, = struct.unpack_from('<I', boot, 44)
+            else:
+                self.root = None  # a fixed region, read by entries() as rootdata
             assert bps == 512
-            self.database = res + nf * fsz
+            rootsectors = (rootents * 32 + 511) // 512
+            self.database = res + nf * fsz + rootsectors
+            total, = struct.unpack_from('<H', boot, 19)
+            if total == 0:
+                total, = struct.unpack_from('<I', boot, 32)
+            self.count = (total - self.database) // self.k
             fh.seek(res * 512)
             self.fat = fh.read(fsz * 512)
+            self.rootdata = None
+            if FAT != 32:  # the region after the last FAT
+                fh.seek((res + nf * fsz) * 512)
+                self.rootdata = fh.read(rootsectors * 512)
         self.csize = self.k * 512
 
     def read_cluster(self, fh, c):
@@ -202,11 +229,17 @@ class Volume:
         return fh.read(self.csize)
 
     def next(self, c):
-        return struct.unpack_from('<I', self.fat, 4 * c)[0] & 0x0FFFFFFF
+        if FAT == 32:
+            return struct.unpack_from('<I', self.fat, 4 * c)[0] & 0x0FFFFFFF
+        if FAT == 16:
+            return struct.unpack_from('<H', self.fat, 2 * c)[0]
+        v, = struct.unpack_from('<H', self.fat, c + c // 2)
+        return (v >> 4) if c & 1 else (v & 0x0FFF)
 
     def dir_chain(self, c):
         out = []
-        while 2 <= c < 0x0FFFFFF8 and c not in out:
+        eoc = {32: 0x0FFFFFF8, 16: 0xFFF8, 12: 0x0FF8}[FAT]
+        while 2 <= c < eoc and c not in out:
             out.append(c)
             c = self.next(c)
         return out
@@ -216,8 +249,11 @@ class Volume:
         out = []
 
         def walk(path, first):
-            with open(self.img, 'rb') as fh:
-                data = b''.join(self.read_cluster(fh, c) for c in self.dir_chain(first))
+            if first is None:  # the fixed root region of FAT12 and FAT16
+                data = self.rootdata
+            else:
+                with open(self.img, 'rb') as fh:
+                    data = b''.join(self.read_cluster(fh, c) for c in self.dir_chain(first))
             for i in range(0, len(data), 32):
                 e = data[i:i + 32]
                 if e[0] == 0:
@@ -260,13 +296,30 @@ def fat_time(t, d):
 
 # --- one card -----------------------------------------------------------------
 
+def free_clusters(img, cur, csize):
+    """Free clusters. minfo prints the count for FAT32 only; for FAT12 and FAT16 it is the
+    bytes free of mdir's last line (digits only: grouping is by locale) over the cluster size."""
+    if FAT == 32:
+        return int(re.search(r'free clusters=(\d+)', tool(['minfo', '-i', img], cur)).group(1))
+    m = re.search(r'([\d ,.]+) bytes free', tool(['mdir', '-i', img, '::'], cur))
+    return int(re.sub(r'\D', '', m.group(1))) // csize
+
+
+def clusters_needed(ops, u, cluster):
+    """The clusters the writes and directories of `ops` take if none is reused (next-fit
+    reuses none before it wraps): an estimate with a directory growth allowance, used only to
+    skip a scenario the volume cannot hold, with the reason printed."""
+    writes = [op for op in ops if op[0] == 'WRITE']
+    dirs = sum(1 for op in ops if op[0] == 'MKDIR')
+    return sum(math.ceil(op[2] / u) for op in writes) + dirs + (32 * len(writes) + cluster - 1) // cluster
+
 def clock_text(cur):
     return cur.strftime('%Y-%m-%d %H:%M:%S')
 
 
 def make_card(outdir, work, scen, build, geom, variant, rnd_seed):
     mb, cluster, spc = geom
-    card = f'{scen}-fat32-{cluster}-{variant}-mtools'
+    card = f'{scen}-fat{FAT}-{cluster}-{variant}-mtools'
     cardname = card + '.img'
     img = os.path.join(outdir, cardname)
     u = cluster // 512
@@ -295,8 +348,8 @@ def make_card(outdir, work, scen, build, geom, variant, rnd_seed):
         with open(img, 'wb') as fh:
             fh.truncate(mb * 1024 * 1024)
         lines.append(f'CLOCK {clock_text(cur)}')
-        say(f'MKFS fat32 {mb} {cluster}', f'mkfs.vfat --invariant -F 32 -s {spc} {cardname}')
-        tool(['mkfs.vfat', '--invariant', '-F', '32', '-s', str(spc), img])
+        say(f'MKFS fat{FAT} {mb} {cluster}', f'mkfs.vfat --invariant -F {FAT} -s {spc} {cardname}')
+        tool(['mkfs.vfat', '--invariant', '-F', str(FAT), '-s', str(spc), img])
         vol = Volume(img)
         half = len(ops) // 2
         for step, op in enumerate(ops):
@@ -320,7 +373,7 @@ def make_card(outdir, work, scen, build, geom, variant, rnd_seed):
                                    modified=clock_text(cur), deleted=False, step='', chain=None)
                 files[path]['first'] = observe(path, files[path])
             elif kind == 'FILL':
-                n = int(re.search(r'free clusters=(\d+)', tool(['minfo', '-i', img], cur)).group(1))
+                n = free_clusters(img, cur, vol.csize)
                 with open(zero, 'wb') as fh:
                     fh.truncate(n * cluster)
                 say(f'WRITE /FILLER.BIN {n * u} FILLER', f'mcopy -i {cardname} zero ::/FILLER.BIN')
@@ -328,7 +381,7 @@ def make_card(outdir, work, scen, build, geom, variant, rnd_seed):
                 files['/FILLER.BIN'] = dict(tag='FILLER', blocks=n * u, created=clock_text(cur),
                                             modified=clock_text(cur), deleted=False, step='', chain=None)
                 files['/FILLER.BIN']['first'] = observe('/FILLER.BIN', files['/FILLER.BIN'])
-                left = int(re.search(r'free clusters=(\d+)', tool(['minfo', '-i', img], cur)).group(1))
+                left = free_clusters(img, cur, vol.csize)
                 if left != 0:
                     fails.append(f'FAIL {card}: {left} free clusters after the filler')
             elif kind == 'DELETE':
@@ -411,10 +464,37 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def geometry_count(work, g):
+    """The cluster count of a volume of geometry `g`, from the boot sector mkfs.vfat wrote on
+    a scratch file in the work directory (outside every card)."""
+    mb, cluster, spc = g
+    probe = os.path.join(work, 'geometry.img')
+    with open(probe, 'wb') as fh:
+        fh.truncate(mb * 1024 * 1024)
+    tool(['mkfs.vfat', '--invariant', '-F', str(FAT), '-s', str(spc), probe])
+    count = Volume(probe).count
+    os.remove(probe)
+    return count
+
+
+def count_in_range(count):
+    """The specification's typing by cluster count, MARGIN clusters inside the boundary."""
+    if FAT == 16:
+        return 4085 + MARGIN <= count <= 65524 - MARGIN
+    if FAT == 12:
+        return count <= 4084 - MARGIN
+    return count >= 65525
+
+
 def main():
-    if len(sys.argv) != 2:
+    global FAT
+    args = sys.argv[1:]
+    if args[:1] == ['--fat'] and len(args) >= 2 and args[1] in ('12', '16', '32'):
+        FAT = int(args[1])
+        args = args[2:]
+    if len(args) != 1:
         sys.exit(__doc__)
-    outdir = sys.argv[1]
+    outdir = args[0]
     if os.path.exists(outdir):
         sys.exit(f'refusing: {outdir} exists')
     os.makedirs(outdir)
@@ -430,8 +510,25 @@ def main():
     os.remove(probe)
     print('mtools', tool(['mcopy', '--version']).splitlines()[0], '|', mkfs_banner)
     fails, cards = [], []
+    geoms = GEOMS_BY_FAT[FAT]
+    counts = {}
+    if FAT != 32:  # ADR-0028 Appendix A: the type of each geometry is checked, and printed
+        for g in geoms:
+            counts[g] = geometry_count(work, g)
+            ok = count_in_range(counts[g])
+            print(f'geometry fat{FAT} {g[0]} MiB, {g[1]}-byte clusters: {counts[g]} clusters '
+                  f'({"inside" if ok else "OUTSIDE"} the type, {MARGIN} clusters from each boundary)')
+            if not ok:
+                fails.append(f'FAIL geometry fat{FAT} {g}: {counts[g]} clusters')
     for scen, build in SCENARIOS:
-        for g in GEOMS:
+        for g in geoms:
+            if FAT != 32:
+                need = clusters_needed(build(g[1] // 512, random.Random(SEEDS.get(scen, 0))),
+                                       g[1] // 512, g[1])
+                if need + need // 20 + 32 > counts[g]:
+                    print(f'SKIP {scen}-fat{FAT}-{g[1]}: needs about {need} clusters (and 5% + 32 '
+                          f'for directories), the volume has {counts[g]}')
+                    continue
             for v in CLOCKS:
                 card, f, img = make_card(outdir, work, scen, build, g, v, SEEDS.get(scen, 0))
                 cards.append(card)
