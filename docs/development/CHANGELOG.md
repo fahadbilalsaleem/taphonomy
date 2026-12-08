@@ -7,16 +7,12 @@ history.
 
 ## Unreleased
 
-### Changed
+Nothing yet.
 
-- Library API (`ADR-0028` stage 1, no behaviour change): the place an
-  entry was read from is a type, `fat_directory::Place`, either
-  `Cluster(n)` or `Root`. `Entry::cluster` and `fat_claims::Rival::cluster`
-  are replaced by `place: Place`, and so is the `cluster` of
-  `extraction::Destination`, which names a recovered file. `Place` prints
-  `c<n>` for a cluster and `root` for the region, so every FAT32 report line
-  and recovered file name is as it was. `read_fat_entry` takes a
-  `fat_directory::FatWidth`, taken from the boot sector.
+## 0.4.0 - 2026-12-09
+
+### Added
+
 - FAT12 and FAT16 volumes are analysed, and their deleted files are
   assessed and recovered as FAT32's are (`ADR-0028`). A partition or a
   sector-0 volume of those types is no longer counted as a filesystem not
@@ -27,29 +23,41 @@ history.
   refused), `ADR-0026`'s shared-run rule applies with a root-region entry
   an owner like any other, and with `--recover` a free run is written and
   reported `RECONSTRUCTED`, named
-  `p<partition>-root-s<slot>-first-<cluster>.bin` for a root-region entry. The first cluster of a FAT12 or FAT16 entry is
-  `DIR_FstClusLO` alone; a live entry whose `DIR_FstClusHI` is not zero is
-  listed with an observation, and a deleted one (or a live file of an
-  orphaned listing) is refused, naming the field, and counted on the
-  `unrecovered` line as `high word not zero`, not as a gap. A boot sector
-  whose root entry count or 16-bit FAT size is zero is refused.
-- Library API (`ADR-0028` stages 2 and 3, as one change since none was
-  released): `fat32::Fat32BootSector` is `fat32::Fat32BootSector` is
-  `FatBootSector`, with a `width`, a `root: RootLocation` (a cluster chain
-  or a fixed region) and the FAT32-only fields in `fat32: Option<Fat32Only>`
-  (`root_cluster()` replaces the field); `Fat32Error` is `FatBootError`
-  (`NotFat32` is `NotFat`, and `InvalidField` names the volume's own
-  `filesystem`, so a FAT32 refusal prints as it did); `Fat32Observation` is
-  `FatObservation`. `fat_directory::DirectoryObservation`'s `cluster` is
-  `place: Place`, and `HighWordNotZero` is new; `Directory` has a
-  `region: Option<RootRegion>`; `enumerate_region` reads a fixed root;
-  `FatWidth::fat_bytes` is new. `EntryKind::ShortName` and
-  `DeletedKind::ShortName` have `fst_clus_hi: u16` (the stored high word on
-  FAT12 and FAT16, 0 on FAT32), `fat_recovery::Ineligible::HighWordNotZero`
-  is new, and `RunCounts::high_word_not_zero` counts it. The report prints
-  a FAT12 or FAT16 volume's `root region` where a FAT32 volume's root cluster, backup
-  boot sector and FAT mirroring are; a root-region entry's position is
+  `p<partition>-root-s<slot>-first-<cluster>.bin` for a root-region
+  entry. The first cluster of a FAT12 or FAT16 entry is `DIR_FstClusLO`
+  alone; a live entry whose `DIR_FstClusHI` is not zero is listed with an
+  observation, and a deleted one (or a live file of an orphaned listing)
+  is refused, naming the field, and counted on the `unrecovered` line as
+  `high word not zero`, not as a gap. A boot sector whose root entry count
+  or 16-bit FAT size is zero is refused. The report prints a FAT12 or
+  FAT16 volume's `root region` where a FAT32 volume's root cluster, backup
+  boot sector and FAT mirroring are, and a root-region entry's position as
   `root s<slot>`.
+
+### Changed
+
+- Library API (`ADR-0028` stage 1, no behaviour change): the place an
+  entry was read from is a type, `fat_directory::Place`, either
+  `Cluster(n)` or `Root`. `Entry::cluster` and `fat_claims::Rival::cluster`
+  are replaced by `place: Place`, and so is the `cluster` of
+  `extraction::Destination`, which names a recovered file. `Place` prints
+  `c<n>` for a cluster and `root` for the region, so every FAT32 report
+  line and recovered file name is as it was. `read_fat_entry` takes a
+  `fat_directory::FatWidth`, taken from the boot sector.
+- Library API (`ADR-0028` stages 2 and 3, as one change since none was
+  released): `fat32::Fat32BootSector` is `FatBootSector`, with a `width`,
+  a `root: RootLocation` (a cluster chain or a fixed region) and the
+  FAT32-only fields in `fat32: Option<Fat32Only>` (`root_cluster()`
+  replaces the field); `Fat32Error` is `FatBootError` (`NotFat32` is
+  `NotFat`, and `InvalidField` names the volume's own `filesystem`, so a
+  FAT32 refusal prints as it did); `Fat32Observation` is `FatObservation`.
+  `fat_directory::DirectoryObservation`'s `cluster` is `place: Place`, and
+  `HighWordNotZero` is new; `Directory` has a `region:
+  Option<RootRegion>`; `enumerate_region` reads a fixed root;
+  `FatWidth::fat_bytes` is new. `EntryKind::ShortName` and
+  `DeletedKind::ShortName` have `fst_clus_hi: u16` (the stored high word
+  on FAT12 and FAT16, 0 on FAT32), `fat_recovery::Ineligible::HighWordNotZero`
+  is new, and `RunCounts::high_word_not_zero` counts it.
 
 ## 0.3.1 - 2026-12-08
 

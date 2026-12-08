@@ -2,13 +2,13 @@
 
 > **Status notice:** This document describes an intended architecture. A
 > section becomes binding only when corresponding code and tests exist.
-> Section 47 records which sections that is true of, as of 2026-12-08.
+> Section 47 records which sections that is true of, as of 2026-12-09.
 
 **Project:** Taphonomy
 **Document:** Architecture Specification
-**Version:** 0.3.1
+**Version:** 0.4.0
 **Status:** Partly implemented; see section 47
-**Last Updated:** 2026-12-08
+**Last Updated:** 2026-12-09
 
 ---
 
@@ -1154,7 +1154,7 @@ No component described here should be interpreted as implemented unless correspo
 # 47. Implementation Map
 
 Which sections of this document now have corresponding code, as of
-2026-12-08. Where a section is marked built, it is binding; where it is not,
+2026-12-09. Where a section is marked built, it is binding; where it is not,
 it remains intent. `ADR-0011` Decision A defines the distinction.
 
 **Built.**
@@ -1162,8 +1162,8 @@ it remains intent. `ADR-0011` Decision A defines the distinction.
 | Section | Where |
 | --- | --- |
 | 5.2 Evidence Management | `src/evidence.rs` opens evidence read-only; `src/hash.rs` computes SHA-256 (`ADR-0004`) |
-| 5.4 Analysis | `src/partition.rs` (MBR, `ADR-0005`), `src/gpt.rs` (GPT, `ADR-0025`), `src/filesystem.rs`, `src/fat.rs`, `src/fat32.rs`, `src/fat_directory.rs`; exFAT in `src/exfat_boot.rs`, `src/exfat_directory.rs`, `src/exfat_claims.rs` and `src/analysis/exfat.rs` (`ADR-0019`, `ADR-0021`, `ADR-0022`) |
-| 5.5 Recovery | `src/fat_recovery.rs` assesses and reads a deleted FAT32 file (`ADR-0010`), and `src/fat_claims.rs` finds the runs two deleted entries share (`ADR-0026`); `src/exfat_recovery.rs` extracts a deleted exFAT set that passed its conditions (`ADR-0022`); `src/extraction.rs` hashes and writes the artifact for both (`ADR-0015`, `ADR-0020`) |
+| 5.4 Analysis | `src/partition.rs` (MBR, `ADR-0005`), `src/gpt.rs` (GPT, `ADR-0025`), `src/filesystem.rs`, `src/fat.rs`, `src/fat32.rs` (FAT12, FAT16 and FAT32 boot sectors, `ADR-0028`), `src/fat_directory.rs`; exFAT in `src/exfat_boot.rs`, `src/exfat_directory.rs`, `src/exfat_claims.rs` and `src/analysis/exfat.rs` (`ADR-0019`, `ADR-0021`, `ADR-0022`) |
+| 5.5 Recovery | `src/fat_recovery.rs` assesses and reads a deleted FAT12, FAT16 or FAT32 file (`ADR-0010`, `ADR-0028`), and `src/fat_claims.rs` finds the runs two deleted entries share (`ADR-0026`); `src/exfat_recovery.rs` extracts a deleted exFAT set that passed its conditions (`ADR-0022`); `src/extraction.rs` hashes and writes the artifact for both (`ADR-0015`, `ADR-0020`) |
 | 15 Evidence Boundary | `EvidenceFile`; asserted by `tests/read_only.rs` |
 | 16 Reader Abstraction | The `EvidenceReader` trait, `read_exact_at` (`ADR-0007`) |
 | 18 Output Boundary | A destination holding the evidence is refused; each artifact is read back after writing (`ADR-0015`) |
@@ -1173,7 +1173,7 @@ it remains intent. `ADR-0011` Decision A defines the distinction.
 | 24 State Management | No global mutable state |
 | 28 Local-First | One dependency, `sha2`; nothing reaches a network |
 | 36 Candidate vs Verified Artifact | `src/confidence.rs`: `RECONSTRUCTED` for FAT32, `UNVERIFIED` for exFAT (`ADR-0003`, `ADR-0014`, `ADR-0022`) |
-| 38, 39, 40 Testing, Fixtures, Laboratory | Unit tests, eighteen integration harnesses, generated fixtures, `docs/development/EXPERIMENTS.md` |
+| 38, 39, 40 Testing, Fixtures, Laboratory | Unit tests, twenty integration harnesses, generated fixtures, `docs/development/EXPERIMENTS.md` |
 
 **In part.**
 
