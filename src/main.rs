@@ -619,11 +619,11 @@ impl Sink for StdoutSink<'_> {
             } => {
                 self.head_content(listing, part);
                 let detail = format!(
-                    "run {}-{}, {} bytes, REFUSED: cluster {shared_cluster} is also claimed by c{} s{}",
+                    "run {}-{}, {} bytes, REFUSED: cluster {shared_cluster} is also claimed by {} s{}",
                     run.first_cluster,
                     run.last_cluster(),
                     run.file_size,
-                    rival.cluster,
+                    rival.place,
                     rival.slot
                 );
                 say!(self.out, "        {:<9} {detail}", entry_position(entry));
@@ -1031,9 +1031,10 @@ fn directories(count: usize) -> &'static str {
     }
 }
 
-/// The `c{cluster} s{slot}` position column shared by every content line.
+/// The `c{cluster} s{slot}` position column shared by every content line,
+/// `root s{slot}` for an entry of the fixed root region.
 fn entry_position(entry: &Entry) -> String {
-    format!("c{} s{}", entry.cluster, entry.slot)
+    format!("{} s{}", entry.place, entry.slot)
 }
 
 /// The heading a directory, or a directory not read, is reported under.
@@ -1596,7 +1597,7 @@ fn rendered(name: Option<&str>) -> &str {
 /// deleted short entry needs: the checksum that recovers its first byte is
 /// held by the entries before it.
 fn print_entry(out: &mut Report, entry: &Entry, entries: &[Entry], index: usize) {
-    let position = format!("c{} s{}", entry.cluster, entry.slot);
+    let position = format!("{} s{}", entry.place, entry.slot);
     let (label, detail) = describe(&entry.kind, entries, index);
 
     say!(out, "      {position:<9} {label:<13} {detail}");

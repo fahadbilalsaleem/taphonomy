@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use taphonomy::EvidenceFile;
 use taphonomy::fat_directory::{
-    DeletedKind, DirectoryObservation, EntryKind, FirstByte, associate, enumerate_root,
+    DeletedKind, DirectoryObservation, EntryKind, FirstByte, Place, associate, enumerate_root,
     recovered_name,
 };
 use taphonomy::fat32::{Fat32BootSector, parse_boot_sector};
@@ -296,14 +296,19 @@ fn a_full_cluster_is_not_treated_as_terminated() {
     let (mut evidence, boot, extent) = open_volume("fat32-root-multicluster.img");
     let root = enumerate_root(&mut evidence, &boot, extent).expect("enumerating");
 
-    let in_first = root.entries.iter().filter(|e| e.cluster == 2).count();
+    let in_first = root
+        .entries
+        .iter()
+        .filter(|e| e.place == Place::Cluster(2))
+        .count();
 
     assert_eq!(
         in_first, SLOTS_PER_CLUSTER,
         "every slot of the first cluster is used"
     );
     assert_eq!(
-        root.entries[SLOTS_PER_CLUSTER].cluster, 19,
+        root.entries[SLOTS_PER_CLUSTER].place,
+        Place::Cluster(19),
         "the seventeenth entry comes from the second cluster"
     );
     assert_eq!(

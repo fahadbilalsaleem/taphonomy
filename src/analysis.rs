@@ -310,7 +310,7 @@ pub enum Event<'a> {
         run: ClusterRun,
         /// The lowest cluster of the run that another run also holds.
         shared_cluster: u32,
-        /// The entry holding it; of several, the lowest by `(cluster, slot)`.
+        /// The entry holding it; of several, the lowest by `(place, slot)`.
         rival: Rival,
     },
 
@@ -1591,7 +1591,7 @@ fn collect_claims(
                 first: run.first_cluster,
                 last: run.last_cluster(),
                 owner: Rival {
-                    cluster: entry.cluster,
+                    place: entry.place,
                     slot: entry.slot,
                 },
             });
@@ -2211,7 +2211,7 @@ fn report_recovery<R: EvidenceReader>(
                     let destination = options.output.map(|directory| Destination {
                         directory,
                         partition,
-                        cluster: entry.cluster,
+                        place: entry.place,
                         slot: entry.slot,
                     });
 
@@ -2260,6 +2260,7 @@ fn report_recovery<R: EvidenceReader>(
 mod tests {
     use super::*;
     use crate::evidence::tests::MemoryImage;
+    use crate::fat_directory::Place;
 
     /// A reference digest, for the invocations that supply one. Its value
     /// never reaches a comparison here: these tests exercise the counts,
@@ -2294,14 +2295,14 @@ mod tests {
         let named = Directory {
             entries: vec![
                 Entry {
-                    cluster: 2,
+                    place: Place::Cluster(2),
                     slot: 3,
                     kind: EntryKind::Deleted {
                         was: DeletedKind::LongName { checksum: 0x35 },
                     },
                 },
                 Entry {
-                    cluster: 2,
+                    place: Place::Cluster(2),
                     slot: 4,
                     kind: EntryKind::Deleted {
                         was: DeletedKind::ShortName {
@@ -2567,6 +2568,15 @@ mod tests {
         image
     }
 
+    /// The cluster of a FAT32 entry's place; a FAT32 volume has no root
+    /// region, so a `Root` here is a test going wrong.
+    fn cluster_of(place: Place) -> u32 {
+        match place {
+            Place::Cluster(cluster) => cluster,
+            Place::Root => panic!("a FAT32 entry cannot be in the root region"),
+        }
+    }
+
     /// What the second pass decided, by `(cluster, slot)` of the entry.
     #[derive(Default)]
     struct Decided {
@@ -2581,13 +2591,14 @@ mod tests {
         fn record(&mut self, event: Event<'_>) {
             match event {
                 Event::ClaimsBoundReached { entry, .. } => {
-                    self.undecided.push((entry.cluster, entry.slot))
+                    self.undecided.push((cluster_of(entry.place), entry.slot))
                 }
-                Event::SharedRun { entry, rival, .. } => self
-                    .shared
-                    .push(((entry.cluster, entry.slot), (rival.cluster, rival.slot))),
+                Event::SharedRun { entry, rival, .. } => self.shared.push((
+                    (cluster_of(entry.place), entry.slot),
+                    (cluster_of(rival.place), rival.slot),
+                )),
                 Event::Recoverable { entry, .. } => {
-                    self.recoverable.push((entry.cluster, entry.slot))
+                    self.recoverable.push((cluster_of(entry.place), entry.slot))
                 }
                 _ => {}
             }

@@ -23,6 +23,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::fat_directory::Place;
 use crate::hash::{Sha256Digest, Sha256Hasher};
 
 /// Size of the buffer the read-back reads through.
@@ -46,10 +47,11 @@ pub struct Destination<'a> {
     /// the GPT entry's index plus one (`ADR-0025` Decision G).
     pub partition: u16,
 
-    /// Directory cluster the entry being recovered was read from.
-    pub cluster: u32,
+    /// Directory cluster or root region the entry being recovered was read
+    /// from. An exFAT entry's position is always a cluster.
+    pub place: Place,
 
-    /// Slot of that entry within its directory cluster, counting from zero.
+    /// Slot of that entry within its place, counting from zero.
     pub slot: usize,
 }
 
@@ -61,7 +63,9 @@ impl Destination<'_> {
     /// reaches the path. The entry's cluster and slot locate it uniquely on
     /// the volume, where a slot alone repeats in every directory cluster,
     /// and the partition makes that location unique on the image, because
-    /// cluster numbers restart in every volume.
+    /// cluster numbers restart in every volume. The place prints through its
+    /// `Display`, `c<n>` or `root`, so a name from a cluster is as it was
+    /// before the type existed.
     /// `SECURITY.md` section 7
     /// requires that a recovered filename never allow a write outside the
     /// destination; a name that cannot contain a separator, a `..` or a
@@ -72,8 +76,8 @@ impl Destination<'_> {
     /// of an artifact a validator has seen.
     pub fn path(&self, first_cluster: u32) -> PathBuf {
         self.directory.join(format!(
-            "p{}-c{}-s{}-first-{first_cluster}.bin",
-            self.partition, self.cluster, self.slot
+            "p{}-{}-s{}-first-{first_cluster}.bin",
+            self.partition, self.place, self.slot
         ))
     }
 }
@@ -651,7 +655,7 @@ pub(crate) mod tests {
         let at = |cluster| Destination {
             directory,
             partition: 1,
-            cluster,
+            place: Place::Cluster(cluster),
             slot: 2,
         };
 

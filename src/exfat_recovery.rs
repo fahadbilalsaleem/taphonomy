@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use crate::evidence::EvidenceReader;
 use crate::exfat_directory::{ExFatContentError, ExFatFile, ExFatPosition, ExFatReader};
 use crate::extraction::{ArtifactWriter, Destination, Extraction, Leftover};
+use crate::fat_directory::Place;
 
 /// Why a recovered exFAT set could not be extracted.
 ///
@@ -90,7 +91,7 @@ pub fn extract<R: EvidenceReader>(
 ) -> Result<Extraction, ExFatExtractionError> {
     let path = destination.map(|d| {
         Destination {
-            cluster: position.cluster,
+            place: Place::Cluster(position.cluster),
             slot: position.slot,
             ..d
         }
@@ -168,7 +169,7 @@ pub(crate) mod tests {
         Destination {
             directory,
             partition: 1,
-            cluster: 999,
+            place: Place::Cluster(999),
             slot: 999,
         }
     }

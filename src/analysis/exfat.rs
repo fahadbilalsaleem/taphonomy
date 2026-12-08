@@ -22,6 +22,7 @@ use crate::exfat_directory::{
 };
 use crate::exfat_recovery;
 use crate::extraction::Destination;
+use crate::fat_directory::Place;
 use crate::filesystem::{UnknownReason, VolumeExtent};
 use crate::validation::{Outcome, validate};
 
@@ -506,7 +507,7 @@ fn report_extraction<R: EvidenceReader>(
     let destination = volume.options.output.map(|directory| Destination {
         directory,
         partition: volume.partition,
-        cluster: position.cluster,
+        place: Place::Cluster(position.cluster),
         slot: position.slot,
     });
 

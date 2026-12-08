@@ -10,7 +10,7 @@
 //! every entry claim the same clusters. One sweep over the runs in order of
 //! their first cluster cuts the cluster range into segments over which the
 //! set of claimants does not change, and keeps each segment that two or more
-//! claimants cover, with the two lowest `(cluster, slot)` owners among them.
+//! claimants cover, with the two lowest `(place, slot)` owners among them.
 //! A run is shared where the first such segment at or after its first
 //! cluster begins inside it. Building is O(n log n) and a query is
 //! O(log n), whatever the number of runs sharing a cluster.
@@ -29,6 +29,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 
+use crate::fat_directory::Place;
+
 /// The most claims collected for one volume.
 ///
 /// A bound the project chose, to keep the memory of the first walk in
@@ -41,15 +43,16 @@ pub const MAX_CLAIMS: usize = 1_048_576;
 
 /// The deleted entry that owns a claim: where its directory entry is.
 ///
-/// `cluster` is `Entry::cluster`, the cluster of the directory that holds
-/// the entry, and `slot` is `Entry::slot`, its position in that cluster.
-/// Two entries never have the same owner, because no cluster is read twice.
-/// The order is the order rivals are chosen in.
+/// `place` is `Entry::place`, the directory cluster or root region that
+/// holds the entry, and `slot` is `Entry::slot`, its position there. Two
+/// entries never have the same owner, because no cluster is read twice and
+/// the root region is read once. The order is the order rivals are chosen
+/// in: by place, then slot.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Rival {
-    /// Cluster of the directory the entry was read from.
-    pub cluster: u32,
-    /// Position within that cluster, counting from zero.
+    /// Directory cluster or root region the entry was read from.
+    pub place: Place,
+    /// Position within that place, counting from zero.
     pub slot: usize,
 }
 
@@ -72,7 +75,7 @@ pub struct Claim {
 pub struct Shared {
     /// The lowest cluster of the run that another run also holds.
     pub cluster: u32,
-    /// Of the entries holding that cluster, the lowest by `(cluster, slot)`.
+    /// Of the entries holding that cluster, the lowest by `(place, slot)`.
     pub rival: Rival,
 }
 
@@ -225,7 +228,10 @@ mod tests {
     use super::*;
 
     fn owner(cluster: u32, slot: usize) -> Rival {
-        Rival { cluster, slot }
+        Rival {
+            place: Place::Cluster(cluster),
+            slot,
+        }
     }
 
     fn claim(first: u32, last: u32, cluster: u32, slot: usize) -> Claim {

@@ -51,7 +51,7 @@ use crate::extraction::{ArtifactWriter, Leftover};
 use crate::fat::FIRST_DATA_CLUSTER;
 use crate::fat_claims::{Claims, Rival};
 use crate::fat_directory::{
-    DeletedKind, DirectoryError, Entry, EntryKind, cluster_offset, read_fat_entry,
+    DeletedKind, DirectoryError, Entry, EntryKind, FatWidth, cluster_offset, read_fat_entry,
 };
 use crate::fat32::Fat32BootSector;
 use crate::filesystem::VolumeExtent;
@@ -356,7 +356,7 @@ pub enum Assessment {
         run: ClusterRun,
         /// The lowest cluster of the run that another run also holds.
         shared_cluster: u32,
-        /// The entry holding it; of several, the lowest by `(cluster, slot)`.
+        /// The entry holding it; of several, the lowest by `(place, slot)`.
         rival: Rival,
     },
 
@@ -513,7 +513,7 @@ pub fn assess_listed<R: EvidenceReader>(
 ///
 /// ADR-0026. A run that reads free is refused where `claims` holds another
 /// run sharing a cluster with it. `claims` should hold this entry's own run,
-/// as the entry implies it, under the entry's own `(cluster, slot)`: an
+/// as the entry implies it, under the entry's own `(place, slot)`: an
 /// entry never conflicts with itself. Where claims that track their owners
 /// do not, the run is refused undecided ([`Assessment::RunNotCollected`]),
 /// and where they reached their bound it is
@@ -540,8 +540,10 @@ pub fn assess_claimed<R: EvidenceReader>(
     // answer: when mirroring is enabled every FAT is current.
     let fat_index = boot.active_fat().unwrap_or(0);
 
+    let width = FatWidth::of(boot);
+
     for cluster in run.first_cluster..=run.last_cluster() {
-        if read_fat_entry(reader, boot, extent, fat_index, cluster)? != 0 {
+        if read_fat_entry(reader, boot, extent, fat_index, width, cluster)? != 0 {
             return Ok(Some(Assessment::RunBroken {
                 run,
                 first_allocated: cluster,
@@ -554,7 +556,7 @@ pub fn assess_claimed<R: EvidenceReader>(
     }
 
     let owner = Rival {
-        cluster: entry.cluster,
+        place: entry.place,
         slot: entry.slot,
     };
     if claims.is_missing(owner) {
@@ -662,7 +664,7 @@ mod tests {
     use super::*;
     use crate::evidence::tests::MemoryImage;
     use crate::extraction::tests::scratch;
-    use crate::fat_directory::NAME_LEN;
+    use crate::fat_directory::{NAME_LEN, Place};
     use crate::hash::Sha256Digest;
 
     const START_LBA: u32 = 2048;
@@ -723,7 +725,7 @@ mod tests {
 
     fn deleted(was: DeletedKind) -> Entry {
         Entry {
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 0,
             kind: EntryKind::Deleted { was },
         }
@@ -777,7 +779,7 @@ mod tests {
     #[test]
     fn a_live_entry_is_not_asked_about() {
         let live = Entry {
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 0,
             kind: EntryKind::ShortName {
                 name: Some("KEEP    TXT".to_string()),
@@ -799,7 +801,7 @@ mod tests {
     #[test]
     fn an_orphaned_listing_offers_its_live_files() {
         let live = |directory, file_size| Entry {
-            cluster: 4,
+            place: Place::Cluster(4),
             slot: 2,
             kind: EntryKind::ShortName {
                 name: Some("IMG_0001.JPG".to_string()),
@@ -847,7 +849,7 @@ mod tests {
     #[test]
     fn a_terminator_is_not_asked_about() {
         let entry = Entry {
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 0,
             kind: EntryKind::Terminator,
         };
@@ -1046,7 +1048,10 @@ mod tests {
         crate::fat_claims::Claim {
             first,
             last,
-            owner: Rival { cluster: 2, slot },
+            owner: Rival {
+                place: Place::Cluster(2),
+                slot,
+            },
         }
     }
 
@@ -1177,7 +1182,7 @@ mod tests {
         let boot = boot();
         let mut image = MemoryImage::new(IMAGE_BYTES);
         let entry = Entry {
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 0,
             kind: EntryKind::Terminator,
         };
@@ -1422,7 +1427,7 @@ mod tests {
         let destination = Destination {
             directory: &control,
             partition: 1,
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 1,
         };
         extract(&found, &boot, extent(), &mut full, Some(destination))
@@ -1438,7 +1443,7 @@ mod tests {
         let destination = Destination {
             directory: &dir,
             partition: 1,
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 1,
         };
         let result = extract(&found, &boot, extent(), &mut truncated, Some(destination));

@@ -7,7 +7,17 @@ history.
 
 ## Unreleased
 
-Nothing yet.
+### Changed
+
+- Library API (`ADR-0028` stage 1, no behaviour change): the place an
+  entry was read from is a type, `fat_directory::Place`, either
+  `Cluster(n)` or `Root`. `Entry::cluster` and `fat_claims::Rival::cluster`
+  are replaced by `place: Place`, and so is the `cluster` of
+  `extraction::Destination`, which names a recovered file. `Place` prints
+  `c<n>` for a cluster and `root` for the region, so every FAT32 report line
+  and recovered file name is as it was. `read_fat_entry` takes a
+  `fat_directory::FatWidth`, and every caller passes the FAT32 width: FAT12
+  and FAT16 are not yet read.
 
 ## 0.3.1 - 2026-12-08
 

@@ -40,7 +40,7 @@ use std::fmt;
 use crate::error::Error;
 use crate::evidence::EvidenceReader;
 use crate::fat::FIRST_DATA_CLUSTER;
-use crate::fat32::{FAT32_ENTRY_BYTES, Fat32BootSector};
+use crate::fat32::Fat32BootSector;
 use crate::filesystem::{VolumeExtent, le_u16, le_u32};
 
 /// Bytes in one directory entry.
@@ -97,18 +97,120 @@ const NAME_ESCAPED_E5: u8 = 0x05;
 /// Bit marking the last entry of a long-name set.
 const LDIR_ORD_LAST: u8 = 0x40;
 
+// The constants below are those of the specification's "FAT Data Structure"
+// heading (Microsoft, FAT32 File System Specification 1.03), which gives the
+// entry width, the end-of-chain range and the bad-cluster mark of each type.
+
+/// Mask applied to a FAT12 table entry once its 12 bits are in place.
+const FAT12_ENTRY_MASK: u32 = 0x0FFF;
+
 /// Mask applied to a FAT32 table entry. The high four bits are reserved.
-const FAT_ENTRY_MASK: u32 = 0x0FFF_FFFF;
+const FAT32_ENTRY_MASK: u32 = 0x0FFF_FFFF;
 
-/// Lowest value marking the end of a cluster chain.
+/// Lowest value marking the end of a FAT12 cluster chain.
+const FAT12_END_OF_CHAIN: u32 = 0x0FF8;
+
+/// Lowest value marking the end of a FAT16 cluster chain.
+const FAT16_END_OF_CHAIN: u32 = 0xFFF8;
+
+/// Lowest value marking the end of a FAT32 cluster chain.
 ///
-/// This is a range, not a single value. Formatting tools write `0x0FFFFFFF`
-/// for files and `0x0FFFFFF8` for the root directory, and both appear in the
-/// project's own fixtures.
-const FAT_END_OF_CHAIN: u32 = 0x0FFF_FFF8;
+/// Each of these is a range, not a single value. Formatting tools write
+/// `0x0FFFFFFF` for files and `0x0FFFFFF8` for the root directory, and both
+/// appear in the project's own fixtures.
+const FAT32_END_OF_CHAIN: u32 = 0x0FFF_FFF8;
 
-/// Value marking a cluster as unusable.
-const FAT_BAD_CLUSTER: u32 = 0x0FFF_FFF7;
+/// Value marking a FAT12 cluster as unusable.
+const FAT12_BAD_CLUSTER: u32 = 0x0FF7;
+
+/// Value marking a FAT16 cluster as unusable.
+const FAT16_BAD_CLUSTER: u32 = 0xFFF7;
+
+/// Value marking a FAT32 cluster as unusable.
+const FAT32_BAD_CLUSTER: u32 = 0x0FFF_FFF7;
+
+/// The width of a FAT's entries, which the volume's type decides
+/// (`ADR-0028` Decision C).
+///
+/// Where the width comes from: every FAT read takes it from
+/// `FatWidth::of`, which on this stage returns FAT32's, the only boot
+/// sector parsed. A later stage derives it there from the volume's cluster
+/// count (`ADR-0028` Decision A).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FatWidth {
+    /// FAT12: 12-bit entries, two to every three bytes.
+    Twelve,
+    /// FAT16: 16-bit entries.
+    Sixteen,
+    /// FAT32: 32-bit entries, of which 28 bits are significant.
+    ThirtyTwo,
+}
+
+impl FatWidth {
+    /// Byte offset of cluster `cluster`'s entry within one FAT: `N + N/2`,
+    /// `N * 2` or `N * 4`. `None` if the offset does not fit.
+    pub fn entry_offset(self, cluster: u32) -> Option<u64> {
+        let n = cluster as u64;
+        match self {
+            FatWidth::Twelve => n.checked_add(n / 2),
+            FatWidth::Sixteen => n.checked_mul(2),
+            FatWidth::ThirtyTwo => n.checked_mul(4),
+        }
+    }
+
+    /// How many bytes are read to get one entry. A FAT12 entry is read as
+    /// two bytes wherever they lie, so one that spans a sector boundary
+    /// needs no special case.
+    pub fn read_len(self) -> usize {
+        match self {
+            FatWidth::Twelve | FatWidth::Sixteen => 2,
+            FatWidth::ThirtyTwo => 4,
+        }
+    }
+
+    /// The entry's value, from the first [`FatWidth::read_len`] bytes of
+    /// `raw` read at [`FatWidth::entry_offset`]. A FAT12 entry is shifted
+    /// right four bits when `cluster` is odd, then masked to 12 bits; a
+    /// FAT32 entry is masked to 28.
+    pub(crate) fn value(self, cluster: u32, raw: [u8; 4]) -> u32 {
+        match self {
+            FatWidth::Twelve => {
+                let two = u16::from_le_bytes([raw[0], raw[1]]) as u32;
+                let shifted = if cluster % 2 == 1 { two >> 4 } else { two };
+                shifted & FAT12_ENTRY_MASK
+            }
+            FatWidth::Sixteen => u16::from_le_bytes([raw[0], raw[1]]) as u32,
+            FatWidth::ThirtyTwo => u32::from_le_bytes(raw) & FAT32_ENTRY_MASK,
+        }
+    }
+
+    /// The lowest value marking the end of a chain; any value at or above
+    /// it does.
+    pub fn end_of_chain(self) -> u32 {
+        match self {
+            FatWidth::Twelve => FAT12_END_OF_CHAIN,
+            FatWidth::Sixteen => FAT16_END_OF_CHAIN,
+            FatWidth::ThirtyTwo => FAT32_END_OF_CHAIN,
+        }
+    }
+
+    /// The value marking a cluster as unusable.
+    pub fn bad_cluster(self) -> u32 {
+        match self {
+            FatWidth::Twelve => FAT12_BAD_CLUSTER,
+            FatWidth::Sixteen => FAT16_BAD_CLUSTER,
+            FatWidth::ThirtyTwo => FAT32_BAD_CLUSTER,
+        }
+    }
+
+    /// The width of the volume `boot` describes: the one place every FAT
+    /// read takes its width from. A FAT32 boot sector is the only one
+    /// parsed on this stage, so it is FAT32's; `ADR-0028` stage 2 derives
+    /// it from the cluster count here and nowhere else.
+    pub(crate) fn of(_boot: &Fat32BootSector) -> FatWidth {
+        FatWidth::ThirtyTwo
+    }
+}
 
 /// Maximum directory entries.
 ///
@@ -240,15 +342,42 @@ pub enum DeletedKind {
     },
 }
 
+/// Where a directory entry was read from: the directory's cluster, or the
+/// fixed root region.
+///
+/// `Cluster` is the cluster of the directory the entry was read from. `Root`
+/// is the fixed root region of FAT12 and FAT16 (`ADR-0028` Decision E),
+/// which no FAT32 volume has. The two are different forms of one type so
+/// that a root-region entry cannot be mistaken for the entry of some
+/// cluster: no number stands for the region. `Root` sorts before every
+/// `Cluster`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Place {
+    /// The fixed root region of a FAT12 or FAT16 volume.
+    Root,
+    /// The cluster of the directory the entry was read from.
+    Cluster(u32),
+}
+
+impl fmt::Display for Place {
+    /// `c<n>` for a cluster, `root` for the region.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Place::Root => write!(f, "root"),
+            Place::Cluster(cluster) => write!(f, "c{cluster}"),
+        }
+    }
+}
+
 /// One directory entry and where it was found.
 ///
-/// The cluster is retained so that a later milestone can name an entry's
+/// The place is retained so that a later milestone can name an entry's
 /// location without walking the chain again.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Entry {
-    /// Cluster the entry was read from.
-    pub cluster: u32,
-    /// Position within that cluster, counting from zero.
+    /// Directory cluster or root region the entry was read from.
+    pub place: Place,
+    /// Position within that place, counting from zero.
     pub slot: usize,
     /// What the entry contains.
     pub kind: EntryKind,
@@ -792,6 +921,7 @@ fn fat_entry_offset(
     boot: &Fat32BootSector,
     extent: VolumeExtent,
     fat_index: u8,
+    width: FatWidth,
     cluster: u32,
 ) -> Result<u64, DirectoryError> {
     let overflow = || DirectoryError::OffsetOverflow { cluster };
@@ -803,8 +933,8 @@ fn fat_entry_offset(
         .and_then(|n| n.checked_mul(boot.geometry.bytes_per_sector as u64))
         .ok_or_else(overflow)?;
 
-    (cluster as u64)
-        .checked_mul(FAT32_ENTRY_BYTES)
+    width
+        .entry_offset(cluster)
         .and_then(|n| n.checked_add(fat_start))
         .ok_or_else(overflow)
 }
@@ -919,7 +1049,8 @@ pub fn enumerate_deleted_directory<R: EvidenceReader>(
     }
 
     let fat_index = boot.active_fat().unwrap_or(0);
-    let fat_entry = read_fat_entry(reader, boot, extent, fat_index, first_cluster)?;
+    let width = FatWidth::of(boot);
+    let fat_entry = read_fat_entry(reader, boot, extent, fat_index, width, first_cluster)?;
     if fat_entry != 0 {
         return Ok(DeletedDirectory::Refused(DeletedDirectoryRefusal::InUse {
             fat_entry,
@@ -1107,7 +1238,7 @@ fn enumerate<R: EvidenceReader>(
                     // already stops the walk, and a second limit would fail
                     // a directory the first one permits. ADR-0009 §4.5.
                     residue.push(Entry {
-                        cluster,
+                        place: Place::Cluster(cluster),
                         slot,
                         kind: classify(raw),
                     });
@@ -1153,7 +1284,7 @@ fn enumerate<R: EvidenceReader>(
             }
 
             entries.push(Entry {
-                cluster,
+                place: Place::Cluster(cluster),
                 slot,
                 kind,
             });
@@ -1171,12 +1302,13 @@ fn enumerate<R: EvidenceReader>(
             break;
         }
 
-        let next = read_fat_entry(reader, boot, extent, fat_index, cluster)?;
+        let width = FatWidth::of(boot);
+        let next = read_fat_entry(reader, boot, extent, fat_index, width, cluster)?;
 
-        if next >= FAT_END_OF_CHAIN {
+        if next >= width.end_of_chain() {
             break;
         }
-        if next == FAT_BAD_CLUSTER {
+        if next == width.bad_cluster() {
             return Err(DirectoryError::BadCluster { cluster: next });
         }
         if next < FIRST_DATA_CLUSTER {
@@ -1200,18 +1332,23 @@ fn enumerate<R: EvidenceReader>(
     ))
 }
 
-/// Reads one FAT entry, masked to its 28 significant bits.
+/// Reads one FAT entry, as `width` says: two bytes for a 12- or 16-bit
+/// entry, four for a 32-bit one masked to its 28 significant bits.
+///
+/// A 12-bit entry is read as the two bytes at its offset wherever they lie,
+/// so one that spans a sector boundary is read like any other.
 pub(crate) fn read_fat_entry<R: EvidenceReader>(
     reader: &mut R,
     boot: &Fat32BootSector,
     extent: VolumeExtent,
     fat_index: u8,
+    width: FatWidth,
     cluster: u32,
 ) -> Result<u32, DirectoryError> {
-    let offset = fat_entry_offset(boot, extent, fat_index, cluster)?;
-    let mut raw = [0u8; FAT32_ENTRY_BYTES as usize];
-    reader.read_exact_at(offset, &mut raw)?;
-    Ok(u32::from_le_bytes(raw) & FAT_ENTRY_MASK)
+    let offset = fat_entry_offset(boot, extent, fat_index, width, cluster)?;
+    let mut raw = [0u8; 4];
+    reader.read_exact_at(offset, &mut raw[..width.read_len()])?;
+    Ok(width.value(cluster, raw))
 }
 
 #[cfg(test)]
@@ -1325,7 +1462,7 @@ mod tests {
         e[OFF_NAME] = NAME_DELETED;
 
         Entry {
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 0,
             kind: classify(&e),
         }
@@ -1338,7 +1475,7 @@ mod tests {
         e[OFF_LDIR_CHKSUM] = checksum;
 
         Entry {
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 0,
             kind: classify(&e),
         }
@@ -1377,7 +1514,7 @@ mod tests {
     fn no_component_leaves_the_byte_destroyed() {
         let entries = vec![
             Entry {
-                cluster: 2,
+                place: Place::Cluster(2),
                 slot: 0,
                 kind: classify(&entry(b"KEEP    TXT", ATTR_ARCHIVE)),
             },
@@ -1412,7 +1549,7 @@ mod tests {
     #[test]
     fn a_live_entry_has_no_destroyed_first_byte() {
         let entries = vec![Entry {
-            cluster: 2,
+            place: Place::Cluster(2),
             slot: 0,
             kind: classify(&entry(b"KEEP    TXT", ATTR_ARCHIVE)),
         }];
@@ -1812,7 +1949,8 @@ mod tests {
         assert_eq!(root.entries.len(), 21);
         assert_eq!(root.short_entry_count(), 20);
         assert_eq!(
-            root.entries[16].cluster, 19,
+            root.entries[16].place,
+            Place::Cluster(19),
             "an entry records the cluster it was read from"
         );
     }
@@ -1939,7 +2077,7 @@ mod tests {
         let boot = boot(0);
         let mut image = MemoryImage::new(IMAGE_BYTES);
         image.write_cluster(2, &[numbered(1)]);
-        image.write_fat(FAT0_BASE, 2, FAT_BAD_CLUSTER);
+        image.write_fat(FAT0_BASE, 2, FatWidth::ThirtyTwo.bad_cluster());
 
         assert!(matches!(
             enumerate_root(&mut image, &boot, extent()),
@@ -1982,7 +2120,7 @@ mod tests {
         );
 
         assert_eq!(root.residue.len(), 1, "but the slot is now classified");
-        assert_eq!(root.residue[0].cluster, 2);
+        assert_eq!(root.residue[0].place, Place::Cluster(2));
         assert_eq!(root.residue[0].slot, 5);
         assert_eq!(
             root.residue[0].kind,
@@ -2264,5 +2402,155 @@ mod tests {
             10
         ))));
         assert!(!is_dot_entry(&classify(&entry(&DOT_NAME, ATTR_ARCHIVE))));
+    }
+
+    // FAT entries by width (ADR-0028 Decision C).
+    //
+    // The tables below are bytes written out by hand, and the expected
+    // offsets and values are worked out beside them, so a test does not
+    // agree with `FatWidth` merely because both use it.
+
+    /// The entry of cluster `n` as `width` reads it from `fat`.
+    fn fat_value(width: FatWidth, fat: &[u8], n: u32) -> u32 {
+        let offset = width.entry_offset(n).expect("fits") as usize;
+        let mut raw = [0u8; 4];
+        raw[..width.read_len()].copy_from_slice(&fat[offset..offset + width.read_len()]);
+        width.value(n, raw)
+    }
+
+    /// Three bytes `23 61 45` hold two FAT12 entries that share the middle
+    /// byte: entry 0 is the byte `23` and the low nibble of `61`, entry 1 the
+    /// high nibble of `61` and the byte `45`.
+    #[test]
+    fn fat12_even_and_odd_entries_share_the_middle_byte() {
+        let fat = [0x23, 0x61, 0x45];
+
+        assert_eq!(FatWidth::Twelve.entry_offset(0), Some(0));
+        assert_eq!(FatWidth::Twelve.entry_offset(1), Some(1));
+        assert_eq!(FatWidth::Twelve.entry_offset(2), Some(3));
+        assert_eq!(FatWidth::Twelve.entry_offset(3), Some(4));
+        assert_eq!(fat_value(FatWidth::Twelve, &fat, 0), 0x123);
+        assert_eq!(fat_value(FatWidth::Twelve, &fat, 1), 0x456);
+    }
+
+    /// An entry on bytes `A0 BC` is `0xBCA` when its number is odd and
+    /// `0xCA0` when it is even: the shift and the mask are not
+    /// interchangeable.
+    #[test]
+    fn fat12_reads_the_same_two_bytes_by_the_parity_of_the_number() {
+        let fat = [0x00, 0xA0, 0xBC, 0x00];
+
+        // The same two bytes, decoded as an odd and as an even entry.
+        assert_eq!(FatWidth::Twelve.value(1, [0xA0, 0xBC, 0, 0]), 0xBCA);
+        assert_eq!(FatWidth::Twelve.value(2, [0xA0, 0xBC, 0, 0]), 0xCA0);
+        assert_eq!(fat_value(FatWidth::Twelve, &fat, 1), 0xBCA);
+    }
+
+    /// Entry 341 is at byte 341 + 170 = 511: its two bytes lie either side
+    /// of a 512-byte boundary. The read is two bytes wherever they lie.
+    #[test]
+    fn a_fat12_entry_may_straddle_a_sector_boundary() {
+        assert_eq!(FatWidth::Twelve.entry_offset(341), Some(511));
+
+        let boot = boot(0);
+        let mut image = MemoryImage::new(IMAGE_BYTES);
+        image.write(FAT0_BASE + 511, &[0xA0, 0xBC]);
+
+        let value = read_fat_entry(&mut image, &boot, extent(), 0, FatWidth::Twelve, 341)
+            .expect("the two bytes are read");
+
+        assert_eq!(value, 0xBCA);
+    }
+
+    /// The last entry of a FAT of four 12-bit entries ends the table: six
+    /// bytes, entry 3 at bytes 4 and 5.
+    #[test]
+    fn the_last_fat12_entry_is_read_at_the_end_of_the_table() {
+        let fat = [0x01, 0x20, 0x00, 0x00, 0xF0, 0xFF];
+
+        assert_eq!(FatWidth::Twelve.entry_offset(3), Some(4));
+        assert_eq!(fat_value(FatWidth::Twelve, &fat, 3), 0xFFF);
+        assert_eq!(fat_value(FatWidth::Twelve, &fat, 0), 0x001);
+    }
+
+    #[test]
+    fn fat16_entries_are_two_bytes() {
+        let fat = [0xF8, 0xFF, 0x34, 0x12];
+
+        assert_eq!(FatWidth::Sixteen.read_len(), 2);
+        assert_eq!(FatWidth::Sixteen.entry_offset(0), Some(0));
+        assert_eq!(FatWidth::Sixteen.entry_offset(1), Some(2));
+        assert_eq!(fat_value(FatWidth::Sixteen, &fat, 0), 0xFFF8);
+        assert_eq!(fat_value(FatWidth::Sixteen, &fat, 1), 0x1234);
+    }
+
+    /// The high four bits of a FAT32 entry are reserved and are not part of
+    /// the value.
+    #[test]
+    fn fat32_masks_the_high_four_bits() {
+        let fat = [0, 0, 0, 0, 0x78, 0x56, 0x34, 0xF2];
+
+        assert_eq!(FatWidth::ThirtyTwo.read_len(), 4);
+        assert_eq!(FatWidth::ThirtyTwo.entry_offset(1), Some(4));
+        assert_eq!(fat_value(FatWidth::ThirtyTwo, &fat, 1), 0x0234_5678);
+    }
+
+    /// Each width's end-of-chain floor and bad mark, and the value just
+    /// below each, decoded from bytes the way a chain walk meets them.
+    #[test]
+    fn end_of_chain_and_bad_cluster_are_told_apart_at_each_width() {
+        // The bytes of cluster 2's entry holding `value`.
+        let table = |width: FatWidth, value: u32| -> Vec<u8> {
+            match width {
+                // Entry 2 is even: bytes 3 and 4, its low 12 bits in the
+                // first and the low nibble of the second.
+                FatWidth::Twelve => vec![0, 0, 0, value as u8, (value >> 8) as u8],
+                FatWidth::Sixteen => [&[0u8; 4][..], &(value as u16).to_le_bytes()].concat(),
+                FatWidth::ThirtyTwo => [&[0u8; 8][..], &value.to_le_bytes()].concat(),
+            }
+        };
+
+        for (width, floor, bad) in [
+            (FatWidth::Twelve, 0x0FF8, 0x0FF7),
+            (FatWidth::Sixteen, 0xFFF8, 0xFFF7),
+            (FatWidth::ThirtyTwo, 0x0FFF_FFF8, 0x0FFF_FFF7),
+        ] {
+            assert_eq!(width.end_of_chain(), floor);
+            assert_eq!(width.bad_cluster(), bad);
+
+            let read = |value| fat_value(width, &table(width, value), 2);
+
+            assert_eq!(read(floor), floor, "the floor reads back");
+            assert!(read(floor) >= width.end_of_chain());
+            assert!(
+                read(floor - 1) < width.end_of_chain(),
+                "just below ends nothing"
+            );
+            assert_eq!(read(bad), width.bad_cluster());
+            assert_ne!(read(bad - 1), width.bad_cluster(), "just below is not bad");
+            assert!(read(width.end_of_chain() + 1) >= width.end_of_chain());
+        }
+    }
+
+    /// `Root` sorts before every cluster, so a root-region entry is the
+    /// lowest owner of a shared run (`ADR-0026`'s order, by place then slot).
+    #[test]
+    fn the_root_region_sorts_before_every_cluster() {
+        assert!(Place::Root < Place::Cluster(0));
+        assert!(Place::Cluster(0) < Place::Cluster(1));
+        assert!(Place::Cluster(2) < Place::Cluster(u32::MAX));
+
+        let mut places = vec![Place::Cluster(9), Place::Root, Place::Cluster(2)];
+        places.sort();
+        assert_eq!(places, [Place::Root, Place::Cluster(2), Place::Cluster(9)]);
+    }
+
+    /// The report and a recovered file's name print a cluster as `c<n>`, as
+    /// they did before the type existed, and the region as `root`.
+    #[test]
+    fn a_place_prints_as_the_report_and_file_names_print_it() {
+        assert_eq!(Place::Cluster(7).to_string(), "c7");
+        assert_eq!(Place::Cluster(0).to_string(), "c0");
+        assert_eq!(Place::Root.to_string(), "root");
     }
 }
