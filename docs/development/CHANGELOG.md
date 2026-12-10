@@ -7,6 +7,10 @@ history.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.4.1 - 2026-12-10
+
 ### Added
 
 - The sets inside a deleted exFAT directory that is read are decided as

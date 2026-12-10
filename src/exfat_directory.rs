@@ -39,10 +39,10 @@
 //! [`ExFatReader::decide_deleted_set`]. The allocation bitmap's entry is
 //! located and range checked by the walk. Its contents are read only
 //! through [`ExFatReader::open_bitmap`] and
-//! [`ExFatReader::cluster_allocated`], which the walk does not call yet.
+//! [`ExFatReader::cluster_allocated`].
 //! Where the up-case table lies, and every live set's allocation, are kept
 //! for [`ExFatReader::check_bitmap`], which checks the bitmap against what
-//! the walk knows is in use; nothing calls it yet either.
+//! the walk knows is in use.
 //!
 //! # Content
 //!
@@ -335,7 +335,7 @@ impl ExFatFile {
 /// The allocation bitmap's entry, located and range checked by the walk.
 ///
 /// Its contents are read only through [`ExFatReader::open_bitmap`] and
-/// [`ExFatReader::cluster_allocated`], which the walk does not call yet.
+/// [`ExFatReader::cluster_allocated`], which phase 2 calls and the walk does not.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExFatBitmapEntry {
     /// First cluster of the bitmap, which the FAT describes.
@@ -3381,7 +3381,7 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
 
     /// The allocation bitmap's entry: located and range checked. Its
     /// contents are read only through [`Self::open_bitmap`] and
-    /// [`Self::cluster_allocated`], which the walk does not call yet.
+    /// [`Self::cluster_allocated`], which phase 2 calls and the walk does not.
     fn read_bitmap(
         &self,
         entry: &RawBytes,
