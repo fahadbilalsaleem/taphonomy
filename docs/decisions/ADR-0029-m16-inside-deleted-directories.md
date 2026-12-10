@@ -1,6 +1,6 @@
 # ADR-0029: Sets Inside Deleted exFAT Directories Are Decided as Every Deleted Set Is
 
-* **Status:** Proposed
+* **Status:** Accepted (Appendix A, 2026-12-10)
 * **Date:** 2026-12-09
 * **Decision owners:** Taphonomy project; decided by the planning session
   under the decision-making the author delegated on 2026-11-13 and
@@ -137,3 +137,65 @@ and FAT32 output is unchanged.
    images holding a usable set inside a read deleted directory change;
    every FAT image and every exFAT image without one is unchanged.
 4. `ADR-0022`'s own acceptance figures on images A and B still hold.
+
+---
+
+## Appendix A: acceptance (2026-12-10)
+
+The decision was implemented in one stage, `136f734`. Section 6's items
+were checked on 2026-12-10 by the planning session, under the
+decision-making the author delegated on 2026-11-13 and restated on
+2026-12-08, with the release build of `136f734` (sha256
+`a8eca32fc4931801aa29fa228af10eceddc751d7c246e4bb5a29eda173116499`).
+With this appendix the decision is accepted.
+
+**Items 1 and 2: NIST and the Linux image.**
+`scripts/experiments/m15-acceptance.sh` with its rule `moe` runs the
+binary with `--recover --output` on all twenty of NIST's exFAT images and
+the Linux image, and for every deleted set the scripts decide, those
+inside deleted directories included, compares the binary's decision with
+`exp-0011-score-nist.py`'s under rule `moe`, to which the script adds
+`ADR-0022` Appendix H (the scorer predates it). Every recovered file must
+equal the clusters the scanner lists and be right by ground truth:
+NIST's block tags, or the format of macOS's own files; for the Linux
+image, the published originals of the same directory and name.
+
+| Images | Sets decided | Agree | Recovered | Right |
+| --- | --- | --- | --- | --- |
+| NIST, twenty | 761 | 761 | 679 | 679 |
+| Linux | 22 | 22 | 18 | 18 |
+
+No image fails and no recovery is wrong. `EXP-0011`'s table gives 656
+recovered right on NIST under rule `moec`, which decides nothing inside
+a deleted directory; the 23 more are the sets inside, and the four other
+sets inside are refused under condition 2, as section 1 expected. On the
+Linux image every one of the 18 files inside its four deleted directories
+is recovered and equals its original by SHA-256. The originals are
+forensics-samples' published files, not a committed table, as for
+`ADR-0022` Appendix F. The check was shown able to fail: without Appendix
+H in the script, the two `/.Trashes/._501` sets of `dfr-02` and `dfr-05`
+are reported as disagreements; one changed byte of a written file, and
+one decision line rewritten, each make `dfr-04` fail.
+
+**Item 3: nothing else changes.** `scripts/experiments/report-diff.sh`
+between the release build of 0.4.0 and this one, over the 106 images of
+the comparison set, changes 13 images, every exit status equal: the nine
+NIST images and the Linux image, one of Nordvik and Axelsson's images and
+two exFAT cards made for the set's findings (`folder-deleted`, bare and
+in an MBR partition), each an image whose 0.4.0 report
+printed `deleted sets not examined`. On each, that line goes, new
+decision lines are added, and the coverage and summary lines follow; no
+decision line of 0.4.0 is removed or altered, and every FAT image is
+unchanged. `scripts/identity-proof.sh` over the 40 images of
+`fixtures/partition`, in its three modes, gives the same table as 0.4.0.
+
+**Item 4: images A and B.** `tests/exfat_analysis.rs` holds `ADR-0022`
+Appendix F's figures on images A and B and passes unchanged.
+
+**Decision G revised.** The author decided on 2026-12-10 that the
+release is 0.4.1, a patch: no filesystem or recovery method is added,
+the sets inside were already found and reported as a gap, and the minor
+version is kept for a new filesystem capability.
+
+**Not measured:** a deleted directory read in part (held by a unit test);
+deleted directories made by Windows.
