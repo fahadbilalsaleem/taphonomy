@@ -7,7 +7,22 @@ history.
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- The sets inside a deleted exFAT directory that is read are decided as
+  every deleted set is, and recovered with `--recover` (`ADR-0029`): the
+  same conditions, the same report line (`c<cluster> s<slot>`, name,
+  outcome) and the same artifact name, from the set's position. Where the
+  entries of such a set are still marked in use, as macOS leaves them, they
+  are accepted when the set is read again; for every other deleted set an
+  entry in use still means the set changed. A deleted directory that is not
+  read, or read in part, and a set inside that is not usable, are still
+  gaps.
+
+### Removed
+
+- The summary line `deleted sets not examined`: no usable set read inside
+  a deleted exFAT directory is left unexamined.
 
 ## 0.4.0 - 2026-12-09
 

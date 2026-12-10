@@ -437,12 +437,16 @@ fn report_deleted_sets<R: EvidenceReader>(
         return leave_not_assessed(Stopped::BitmapNotBelieved(&error), all, counts, sink);
     }
 
-    match reader.read_deleted_directories(&mut bitmap) {
+    // The sets recorded inside deleted directories are sets to decide too,
+    // so a stop after them leaves them not assessed as well.
+    let before = reader.deleted_sets_recorded();
+    let read = reader.read_deleted_directories(&mut bitmap);
+    let all = all + (reader.deleted_sets_recorded() - before);
+    match read {
         Ok(read) => {
-            let (unread, unseen, not_examined) = deleted_directory_gaps(&read);
+            let (unread, unseen) = deleted_directory_gaps(&read);
             counts.exfat_deleted_directories_unread += unread;
             counts.exfat_claimants_not_followed += unseen;
-            counts.exfat_sets_inside_not_examined += not_examined;
             sink.record(Event::ExFatDeletedDirectoriesRead(&read));
         }
         Err(error) => {
@@ -546,10 +550,11 @@ fn report_extraction<R: EvidenceReader>(
 
 /// The gaps a reading of the deleted directories leaves (ADR-0022 Decision
 /// K, Appendix D): the deleted directories not read whole, each kind of
-/// reason summed; the sets inside whose claims were not recorded; and the
-/// sets inside recorded for their claims, which are never decided, so not
-/// examined. Each set inside is in exactly one of the last two.
-fn deleted_directory_gaps(read: &DeletedDirectoriesRead) -> (usize, usize, usize) {
+/// reason summed (one read in part is one of them, its sets read being
+/// decided all the same, ADR-0029 Decision D); and the sets inside whose
+/// claims were not recorded. The sets inside that were recorded are deleted
+/// sets, decided in phase 2.
+fn deleted_directory_gaps(read: &DeletedDirectoriesRead) -> (usize, usize) {
     let unread = read.not_read_out_of_range
         + read.not_read_malformed
         + read.not_read_in_use
@@ -557,11 +562,7 @@ fn deleted_directory_gaps(read: &DeletedDirectoriesRead) -> (usize, usize, usize
         + read.not_read_bound
         + read.partly_read;
     let unseen = read.sets_inside_unusable + read.sets_inside_unrecorded;
-    (
-        unread as usize,
-        unseen as usize,
-        read.sets_inside_recorded as usize,
-    )
+    (unread as usize, unseen as usize)
 }
 
 /// Counts `sets` deleted sets not assessed for `reason`, and reports it
@@ -1345,16 +1346,15 @@ mod tests {
         assert_eq!(counts.exfat_deleted_directories(), 1);
         assert_eq!(counts.exfat_deleted_directories_unread(), 1);
         assert_eq!(counts.exfat_claimants_not_followed(), 0);
-        // Not read, so no set inside was seen to count as not examined.
-        assert_eq!(counts.exfat_sets_inside_not_examined(), 0);
+        assert_eq!(counts.exfat_no_data(), 0);
         assert_eq!(counts.coverage(), Coverage::Incomplete);
     }
 
-    /// `full` is read and holds two usable sets: each recorded for its
-    /// claim and never decided, a deleted set not examined, and the
-    /// volume's only gap (ADR-0022 Decision K).
+    /// `full` is read and holds two usable sets with no data: each is
+    /// decided like any deleted set (ADR-0029), none is left over, and the
+    /// volume has no gap (T6).
     #[test]
-    fn usable_sets_inside_a_read_deleted_directory_are_not_examined_and_a_gap() {
+    fn usable_sets_inside_a_read_deleted_directory_are_decided() {
         let mut vol = with_root(&deleted(directory("full", 21, 1)));
         vol.chain(&[21]);
         let mut inside = deleted(file("a", 0, 0));
@@ -1362,18 +1362,21 @@ mod tests {
         vol.put(21, 0, &inside);
 
         let (counts, transcript) = analyse(&mut vol, Limits::DEFAULT);
-        assert_eq!(decided(&transcript), ["c2 s5 deleted directory"]);
-        assert!(
-            transcript.contains(&"deleted directories read 1".to_string()),
-            "{transcript:?}"
+        assert_eq!(
+            decided(&transcript),
+            [
+                "c2 s5 deleted directory",
+                "c21 s0 no data",
+                "c21 s3 no data"
+            ]
         );
-        assert_eq!(counts.exfat_sets_inside_not_examined(), 2);
+        assert_eq!(counts.exfat_no_data(), 2);
         assert_eq!(counts.exfat_deleted_directories(), 1);
         assert_eq!(counts.exfat_deleted_directories_unread(), 0);
         assert_eq!(counts.exfat_claimants_not_followed(), 0);
         assert_eq!(counts.exfat_not_assessed(), 0);
         assert_eq!(counts.exfat_sets_unusable(), 0);
-        assert_eq!(counts.coverage(), Coverage::Incomplete);
+        assert_eq!(counts.coverage(), Coverage::Complete);
     }
 
     /// `full` is read and holds a set that is not usable: a finding, and
@@ -1391,8 +1394,8 @@ mod tests {
         assert_eq!(counts.exfat_deleted_directories(), 1);
         assert_eq!(counts.exfat_deleted_directories_unread(), 0);
         assert_eq!(counts.exfat_claimants_not_followed(), 1);
-        // Counted once, as a claim not followed; never also not examined.
-        assert_eq!(counts.exfat_sets_inside_not_examined(), 0);
+        // Counted once, as a claim not followed; never also decided.
+        assert_eq!(counts.exfat_no_data(), 0);
         assert_eq!(counts.coverage(), Coverage::Incomplete);
     }
 
@@ -1413,6 +1416,48 @@ mod tests {
             Some("c2 s11 left by bound")
         );
         assert_eq!(counts.exfat_not_assessed(), 1);
+        assert_eq!(counts.coverage(), Coverage::Incomplete);
+    }
+
+    /// The same bound for sets inside a deleted directory, left marked in
+    /// use: the third is left by it, and is counted not assessed (T7).
+    #[test]
+    fn a_set_inside_past_phase_2s_work_bound_is_not_assessed() {
+        let mut vol = with_root(&deleted(directory("gone", 20, 1)));
+        vol.chain(&[20]);
+        vol.chain(&(40..190).collect::<Vec<u32>>());
+        for (slot, name) in [(0, "a"), (3, "b"), (6, "c")] {
+            vol.put(20, slot, &file(name, 40, 150 * 512));
+        }
+
+        let (counts, transcript) = analyse(&mut vol, Limits::DEFAULT);
+        assert_eq!(
+            decided(&transcript).last().copied(),
+            Some("c20 s6 left by bound")
+        );
+        assert_eq!(counts.exfat_not_assessed(), 1);
+        assert_eq!(counts.coverage(), Coverage::Incomplete);
+    }
+
+    /// `gone` has two clusters and the cap stops its read after the first:
+    /// the set read before the stop is decided, and the directory is still a
+    /// gap, so the volume is not complete (Decision D; T12).
+    #[test]
+    fn the_sets_read_before_a_deleted_directory_was_stopped_are_decided() {
+        let limits = Limits {
+            directory_clusters: 4,
+            ..Limits::DEFAULT
+        };
+        let mut vol = with_root(&deleted(directory("gone", 20, 2)));
+        vol.chain(&[20, 21]);
+        vol.put(20, 0, &file("before", 30, 512));
+        vol.put(21, 0, &file("after", 31, 512));
+
+        let (counts, transcript) = analyse(&mut vol, limits);
+        let lines = decided(&transcript);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].starts_with("c20 s0 "), "{lines:?}");
+        assert_eq!(counts.exfat_deleted_directories_unread(), 1);
         assert_eq!(counts.coverage(), Coverage::Incomplete);
     }
 
@@ -1575,11 +1620,30 @@ mod tests {
             not_read_bound: 16,
             partly_read: 32,
             clusters_read: 1 << 13,
-            sets_inside_recorded: 1 << 14,
             sets_inside_unusable: 64,
             sets_inside_unrecorded: 128,
         };
-        assert_eq!(deleted_directory_gaps(&read), (63, 192, 1 << 14));
+        assert_eq!(deleted_directory_gaps(&read), (63, 192));
+    }
+
+    /// `gone`'s set `far` names a chain whose FAT entries lie in the FAT's
+    /// second sector, which following the claims is the first to read: it
+    /// fails after `far` was recorded, and both sets are not assessed, the
+    /// one inside included (T13).
+    #[test]
+    fn an_error_following_the_claims_leaves_the_sets_inside_not_assessed() {
+        let mut vol = with_root(&deleted(directory("gone", 20, 1)));
+        vol.chain(&[20]);
+        vol.chain(&[150, 151]);
+        vol.put(20, 0, &deleted(file("far", 150, 1024)));
+        let second = 24 * 512 + 512;
+
+        let (counts, transcript) = analyse_tripped(&mut vol, None, Some(second..second + 512));
+        assert_eq!(
+            transcript.last().map(String::as_str),
+            Some("not assessed 2: claims")
+        );
+        assert_eq!(counts.exfat_not_assessed(), 2);
     }
 
     /// The bitmap's cluster has no chain in the FAT, so the bitmap cannot

@@ -187,8 +187,6 @@ Taphonomy is early, and deliberately narrow.
   metadata can pass every check while the clusters hold stale data that
   is not zeros. Such data is recovered as if it were the file's; every
   exFAT recovery carries a caveat saying so.
-* Files inside a deleted exFAT directory are not recovered: the directory
-  is read only for the claims of the sets inside it.
 * A deleted FAT32 directory is read from its first cluster only; a
   listing that may continue past it is reported as a gap.
 * A directory nothing names is found only while its first cluster still

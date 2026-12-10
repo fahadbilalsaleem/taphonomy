@@ -6,10 +6,8 @@
 //! evidence, so the rule can be tested apart from any volume.
 //!
 //! A claimant is a usable deleted entry set, with its creation and
-//! modification keys, or an orphan Stream Extension, which has no time, or
-//! a set read inside a deleted directory (ADR-0022 Decision K), which has
-//! its two keys and is a rival exactly as a deleted set is, but is not
-//! decided: it gets no verdict. A
+//! modification keys (one inside a deleted directory too, ADR-0029), or an
+//! orphan Stream Extension, which has no time and gets no verdict. A
 //! set is refused where another claimant shares a cluster with it and that
 //! claimant has no time, or holds a creation or modification key that cannot
 //! be compared with this set's creation key, or one at or after it. The set's
@@ -104,13 +102,9 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Claimant {
     /// It has keys and is ordered against as a rival: a set. An orphan is
-    /// not, so no set it meets can be ordered against it.
+    /// not, so no set it meets can be ordered against it. Only a timed
+    /// claimant receives a verdict.
     pub(crate) timed: bool,
-
-    /// It receives a verdict: a deleted set the walk recorded. A set inside
-    /// a deleted directory is timed and not decided. `decided` implies
-    /// `timed`: a claimant with no keys cannot be decided.
-    pub(crate) decided: bool,
     pub(crate) created: Option<Key>,
     pub(crate) modified: Option<Key>,
 }
@@ -162,18 +156,17 @@ pub enum ConditionTwo {
     Unordered,
 }
 
-/// Decides condition 2 for every decided claimant: `None` for one that is
-/// not, which is still a rival to every set it meets.
+/// Decides condition 2 for every timed claimant: `None` for an orphan,
+/// which is still a rival to every set it meets.
 ///
 /// `runs` may be in any order, and one claimant's may overlap or repeat.
+/// A verdict depends on the claimants and their runs, not on their order:
+/// every step counts claimants on stretches, and the sorts only order work
+/// that gives the same result for equal keys.
 pub(crate) fn decide(claimants: &[Claimant], runs: &[ClaimRun]) -> Vec<Option<ConditionTwo>> {
-    debug_assert!(
-        claimants.iter().all(|c| c.timed || !c.decided),
-        "a decided claimant is timed"
-    );
     let mut verdicts: Vec<Option<ConditionTwo>> = claimants
         .iter()
-        .map(|c| (c.timed && c.decided).then_some(ConditionTwo::Holds))
+        .map(|c| c.timed.then_some(ConditionTwo::Holds))
         .collect();
 
     let spans = Spans::new(claimants.len(), runs);
@@ -457,24 +450,14 @@ mod tests {
     fn timed(created: Option<Key>, modified: Option<Key>) -> Claimant {
         Claimant {
             timed: true,
-            decided: true,
             created,
             modified,
-        }
-    }
-
-    /// A set inside a deleted directory: a rival with keys, not decided.
-    fn inside(created: Option<Key>, modified: Option<Key>) -> Claimant {
-        Claimant {
-            decided: false,
-            ..timed(created, modified)
         }
     }
 
     fn orphan() -> Claimant {
         Claimant {
             timed: false,
-            decided: false,
             created: None,
             modified: None,
         }
@@ -667,40 +650,43 @@ mod tests {
         assert_eq!(v, vec![Some(Unordered), None, Some(Holds)]);
     }
 
-    /// ADR-0022 Decision K: a set inside a deleted directory is a rival
-    /// with its two times, as a deleted set is.
+    /// A verdict follows its claimant, not its place in the list: every
+    /// order of claimants that share clusters gives each the same verdict.
     #[test]
-    fn an_undecided_rival_refuses_a_set_created_before_it_and_not_one_after() {
-        let rival = inside(k(4, 0x90), k(4, 0x90));
-        let runs = [run(0, 5, 2), run(1, 6, 1)];
-        let before = [timed(k(0, 0x90), k(0, 0x90)), rival];
-        assert_eq!(decide(&before, &runs), vec![Some(Later), None]);
-        let after = [timed(k(8, 0x90), k(8, 0x90)), rival];
-        assert_eq!(decide(&after, &runs), vec![Some(Holds), None]);
-    }
-
-    #[test]
-    fn an_undecided_rival_without_a_creation_key_leaves_the_set_unordered() {
-        let c = [timed(k(8, 0x90), k(8, 0x90)), inside(None, k(0, 0x90))];
-        let v = decide(&c, &[run(0, 5, 1), run(1, 5, 1)]);
-        assert_eq!(v, vec![Some(Unordered), None]);
-    }
-
-    /// Alone, meeting a later set, meeting an orphan, and with a creation
-    /// key that cannot be compared: each is a place a verdict is written.
-    #[test]
-    fn an_undecided_claimant_gets_no_verdict() {
-        let alone = [inside(k(0, 0x90), k(0, 0x90))];
-        assert_eq!(decide(&alone, &[run(0, 5, 1)]), vec![None]);
-
-        let shared = [run(0, 5, 1), run(1, 5, 1)];
-        for me in [
-            inside(k(0, 0x90), k(0, 0x90)),
-            inside(k(0, 0x90), k(0, 0x94)),
-            inside(None, k(0, 0x90)),
-        ] {
-            for rival in [timed(k(8, 0x90), k(8, 0x90)), orphan(), me] {
-                assert_eq!(decide(&[me, rival], &shared)[0], None, "{me:?} {rival:?}");
+    fn a_verdict_does_not_depend_on_the_order_of_claimants() {
+        let claimants = [
+            timed(k(0, 0x90), k(0, 0x90)),
+            timed(k(4, 0x90), k(4, 0x90)),
+            timed(None, k(0, 0x90)),
+            timed(k(4, 0x90), k(8, 0x94)),
+            orphan(),
+        ];
+        let runs = [
+            run(0, 5, 2),
+            run(1, 6, 2),
+            run(2, 6, 1),
+            run(3, 7, 1),
+            run(4, 5, 1),
+        ];
+        let base = decide(&claimants, &runs);
+        for shift in 1..claimants.len() {
+            let order: Vec<usize> = (0..claimants.len())
+                .map(|i| (i + shift) % claimants.len())
+                .collect();
+            let moved: Vec<Claimant> = order.iter().map(|&i| claimants[i]).collect();
+            let moved_runs: Vec<ClaimRun> = runs
+                .iter()
+                .map(|r| ClaimRun {
+                    owner: order
+                        .iter()
+                        .position(|&i| i == r.owner as usize)
+                        .expect("each owner is in the order") as u32,
+                    ..*r
+                })
+                .collect();
+            let verdicts = decide(&moved, &moved_runs);
+            for (place, &original) in order.iter().enumerate() {
+                assert_eq!(verdicts[place], base[original], "shift {shift}");
             }
         }
     }
@@ -745,7 +731,7 @@ mod tests {
         (0..claimants.len())
             .map(|s| {
                 let me = claimants[s];
-                if !me.decided {
+                if !me.timed {
                     return None;
                 }
                 let mut verdict = Holds;
@@ -815,12 +801,7 @@ mod tests {
                     } else {
                         let created = draw_key(&mut rng);
                         let modified = draw_key(&mut rng);
-                        // One set in five is inside a deleted directory.
-                        if rng.below(5) == 0 {
-                            inside(created, modified)
-                        } else {
-                            timed(created, modified)
-                        }
+                        timed(created, modified)
                     }
                 })
                 .collect();

@@ -101,7 +101,6 @@ fn image_a_is_analysed_and_every_deleted_set_is_decided() {
 /// decide them, through the summary and one line of each kind A holds.
 fn assert_image_a_decisions(out: &str) {
     assert!(out.contains("      deleted entry sets 122\n"), "{out}");
-    assert!(!out.contains("not examined"), "{out}");
     assert!(out.contains("\n    deleted entry sets\n"), "{out}");
     assert!(
         out.contains("unrecovered  4 refused, 112 not read, 6 size zero\n"),
@@ -147,7 +146,6 @@ fn image_b_lists_what_survived_and_counts_the_three_targets_among_its_deleted_se
     // and 2, with condition 3 not checked. No gap of any kind.
     assert!(out.contains("coverage     complete\n"), "{out}");
     assert!(out.contains("      deleted entry sets 125\n"), "{out}");
-    assert!(!out.contains("not examined"), "{out}");
     assert!(
         out.contains("unrecovered  4 refused, 115 not read, 6 size zero\n"),
         "{out}"
@@ -293,8 +291,8 @@ fn reseal(set: &mut [u8]) {
 ///   sealed again; cluster 219 is zeroed and given a copy of FILL012.bin's
 ///   set (slot 49) with a byte of its name changed, then an intact copy of
 ///   a FILL233.bin set. The directory is read: the first set inside is not
-///   usable, so its claim is unseen; the second is recorded for its claim
-///   and not examined.
+///   usable, so its claim is unseen; the second is decided as any deleted
+///   set is (ADR-0029).
 #[test]
 fn a_deleted_directory_not_read_and_an_unusable_set_are_gaps_on_image_a() {
     let (output, out) = run_altered_a("directory-and-unusable", |bytes| {
@@ -341,10 +339,11 @@ fn a_deleted_directory_not_read_and_an_unusable_set_are_gaps_on_image_a() {
         out.contains(&gap_line("claimants not followed", 1)),
         "{out}"
     );
-    // The usable set inside FILL010.bin: read for its claim and not
-    // examined (`ADR-0022` Decision K).
+    // The usable set inside FILL010.bin is decided, and is no gap.
     assert!(
-        out.contains(&gap_line("deleted sets not examined", 1)),
+        out.contains(
+            "      c219 s3              FILL233.bin   no content: no cluster and no data\n"
+        ),
         "{out}"
     );
     for name in ["FILL002.bin", "FILL010.bin"] {
@@ -359,8 +358,71 @@ fn a_deleted_directory_not_read_and_an_unusable_set_are_gaps_on_image_a() {
     );
     assert!(!out.contains("FILL008.bin   cluster"), "{out}");
     assert!(
-        out.contains("unrecovered  3 refused, 110 not read, 6 size zero\n"),
+        out.contains("unrecovered  3 refused, 110 not read, 7 size zero\n"),
         "{out}"
+    );
+}
+
+/// Image A with FILL010.bin (slot 43) a deleted directory of cluster 219 as
+/// above, and FILL012.bin's set (slot 49) moved into it: its original
+/// entries become unused entries of another type, so the file is a deleted
+/// set inside a deleted directory only. Without `--recover` it is decided
+/// and left unread; with it, it is recovered under a name from its position
+/// and equals the generator's file (ADR-0029; T9, T10).
+#[test]
+fn a_set_moved_inside_a_deleted_directory_is_recovered_on_image_a() {
+    let edit = |bytes: &mut Vec<u8>| {
+        let at = image_a_root_slot(43);
+        let set = &mut bytes[at..at + 96];
+        set[4] = 0x10;
+        set[5] = 0x00;
+        set[32 + 8..32 + 16].copy_from_slice(&4096u64.to_le_bytes());
+        set[32 + 24..32 + 32].copy_from_slice(&4096u64.to_le_bytes());
+        reseal(set);
+
+        let from = image_a_root_slot(49);
+        let moved = bytes[from..from + 96].to_vec();
+        for entry in 0..3 {
+            bytes[from + entry * 32] = 0x01;
+        }
+        let cluster = image_a_cluster(219);
+        bytes[cluster..cluster + 4096].fill(0);
+        bytes[cluster..cluster + 96].copy_from_slice(&moved);
+    };
+
+    let (output, out) = run_altered_a("moved-inside", edit);
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("      c219 s0 "))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("FILL012.bin"), "{line}");
+    assert!(line.ends_with("condition 3 not checked"), "{line}");
+    assert!(!out.contains("      c5 s49 "), "{out}");
+
+    let mut bytes = fs::read(fixture("exp9-A.vhd")).expect("reading image A");
+    edit(&mut bytes);
+    let copy = scratch("moved-inside-recover").join("a-altered.vhd");
+    fs::write(&copy, &bytes).expect("writing the copy");
+    let dir = empty_scratch("moved-inside-out");
+    let output = run_with(
+        &copy,
+        &["--recover", "--output", dir.to_str().expect("a UTF-8 path")],
+    );
+    let out = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    let moved: Vec<_> = recovered(&out)
+        .into_iter()
+        .filter(|set| set.name == "FILL012.bin")
+        .collect();
+    assert_eq!(moved.len(), 1, "{out}");
+    let path = moved[0].written.as_ref().expect("written");
+    let name = path.file_name().and_then(|n| n.to_str()).expect("a name");
+    assert!(name.starts_with("p1-c219-s0-first-"), "{name}");
+    let bytes = fs::read(path).expect("reading the recovered file");
+    assert!(
+        bytes == content("FILL012.bin", moved[0].size),
+        "differs from the generator's content"
     );
 }
 

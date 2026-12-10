@@ -31,15 +31,12 @@
 //! set and, where usable, recorded (ADR-0022 Decision B and Appendix B); an
 //! unused Stream Extension outside any set is recorded as an orphan. Their
 //! claims are followed, and condition 2 decided over them, by
-//! [`ExFatReader::assess_claims`], which nothing calls yet. A deleted
-//! directory is read for the claims of the sets inside it, which are
-//! rivals and are not decided (ADR-0022 Decision K), by
-//! [`ExFatReader::read_deleted_directories`], which nothing calls yet
-//! either. Each recorded deleted set is then read again and decided, in
-//! the order of ADR-0022 section 6 and Appendix E, by
-//! [`ExFatReader::decide_deleted_set`], which nothing calls yet. The
-//! allocation
-//! bitmap's entry is
+//! [`ExFatReader::assess_claims`]. A deleted directory is read for the sets
+//! inside it, which are recorded as deleted sets with a flag (ADR-0022
+//! Decision K, ADR-0029), by [`ExFatReader::read_deleted_directories`]. Each
+//! recorded deleted set is then read again and decided, in the order of
+//! ADR-0022 section 6 and Appendix E, by
+//! [`ExFatReader::decide_deleted_set`]. The allocation bitmap's entry is
 //! located and range checked by the walk. Its contents are read only
 //! through [`ExFatReader::open_bitmap`] and
 //! [`ExFatReader::cluster_allocated`], which the walk does not call yet.
@@ -157,7 +154,7 @@ pub const MAX_LIVE_ALLOCATIONS: usize = 1 << 22;
 /// (Decision J). Orphan Stream Extensions share the bound (ADR-0022
 /// Appendix C): an orphan is 32 bytes, so a record held to the bound by
 /// orphans alone is smaller. Sets inside deleted directories (Decision K)
-/// share it too, at 32 bytes each.
+/// are deleted sets and are 64 bytes each, like any.
 pub const MAX_DELETED_SETS: usize = 1 << 20;
 
 /// The most runs of clusters held in the claims table for one volume
@@ -417,6 +414,10 @@ impl RawTime {
 /// (in the reader's shared list, from `clusters_start`, `clusters_len` of
 /// them), its allocation, and its creation and modification times. Its name
 /// is not held: phase 2 reads the set again from those clusters.
+///
+/// `inside` is set for a set read inside a deleted directory (ADR-0022
+/// Decision K, ADR-0029): macOS leaves such a set's entries marked in use,
+/// so only for it does the second read accept that (ADR-0029 Decision B).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct DeletedSet {
     position: ExFatPosition,
@@ -424,6 +425,7 @@ struct DeletedSet {
     clusters_len: u8,
     attributes: u16,
     no_fat_chain: bool,
+    inside: bool,
     first_cluster: u32,
     data_length: u64,
     valid_data_length: u64,
@@ -431,17 +433,15 @@ struct DeletedSet {
     modified: RawTime,
 }
 
-/// A usable set read inside a deleted directory (ADR-0022 Decision K),
-/// whatever its own InUse bit: kept for its claim and its two times. It is
-/// a rival to the deleted sets and is not decided, so nothing phase 2
-/// would read it again by is held.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct InnerSet {
-    no_fat_chain: bool,
-    first_cluster: u32,
-    data_length: u64,
-    created: RawTime,
-    modified: RawTime,
+/// What reading one deleted File set came to; the caller counts it, because
+/// the walk and the reading of a deleted directory count differently.
+enum SetRead {
+    /// Not usable: it claims nothing.
+    Unusable,
+    /// Usable, and past [`Limits::deleted_sets`].
+    Unrecorded,
+    /// Recorded; `directory` is where it marks a directory to be read.
+    Recorded { directory: Option<DirectorySource> },
 }
 
 /// The creation and modification times a File entry holds.
@@ -617,19 +617,15 @@ impl From<ChainFault> for ExFatBitmapError {
 /// deleted set, and what the claims bounds left unseen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimsAssessed {
-    /// One per deleted set the walk recorded, in the order it found them;
-    /// `None` where a claims bound left it not assessed.
+    /// One per recorded deleted set, those inside deleted directories
+    /// included, in the order recorded; `None` where a claims bound left it
+    /// not assessed.
     pub verdicts: Vec<Option<ConditionTwo>>,
 
     /// Orphan Stream Extensions whose claims were followed.
     pub orphan_streams: u64,
 
-    /// Sets inside deleted directories whose claims were followed: rivals
-    /// to the deleted sets, and not decided (ADR-0022 Decision K).
-    pub inner_sets: u64,
-
-    /// Claimants, deleted sets, orphans or sets inside deleted directories,
-    /// whose claims a bound left unseen.
+    /// Claimants, deleted sets or orphans, whose claims a bound left unseen.
     pub unrecorded: u64,
 
     /// Runs of clusters held in the claims table.
@@ -689,9 +685,6 @@ pub struct DeletedDirectoriesRead {
 
     /// Clusters read, over the directories read whole and in part.
     pub clusters_read: u64,
-
-    /// Usable sets inside, recorded for their claims. None is decided.
-    pub sets_inside_recorded: u64,
 
     /// Sets inside that are not usable: they claim nothing, so what they
     /// held is unseen.
@@ -1698,10 +1691,6 @@ pub struct ExFatReader<'a, R: EvidenceReader> {
     orphans: Vec<OrphanStream>,
     orphans_unrecorded: u64,
 
-    /// Every usable set found inside a deleted directory, within the same
-    /// bound again.
-    inner: Vec<InnerSet>,
-
     /// The bitmap check passed: deleted directories may be read.
     bitmap_checked: bool,
 
@@ -1739,7 +1728,6 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             deleted_unrecorded: 0,
             orphans: Vec::new(),
             orphans_unrecorded: 0,
-            inner: Vec::new(),
             bitmap_checked: false,
             decide_steps_left: CLAIM_LINKS_PER_CLUSTER * boot.cluster_count as u64,
             decide_bound_hit: false,
@@ -1748,7 +1736,7 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
 
     /// Claimants recorded so far, which [`Limits::deleted_sets`] bounds.
     fn claimants_recorded(&self) -> usize {
-        self.deleted.len() + self.orphans.len() + self.inner.len()
+        self.deleted.len() + self.orphans.len()
     }
 
     /// Clusters read as directories so far, over every directory.
@@ -2192,11 +2180,10 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
     /// counted by the first of those it failed, and its claims are unseen.
     ///
     /// Inside one, every File set is a deleted set whatever its InUse bits
-    /// say, because macOS leaves them set. A usable one is recorded for its
-    /// claim and its two times, and is never decided, recorded as live or
-    /// recorded as a deleted set of the walk's. An unused Stream Extension
-    /// outside a set is an orphan, as anywhere. Every other entry is
-    /// skipped.
+    /// say, because macOS leaves them set. A usable one is recorded as a
+    /// deleted set, flagged as inside, and decided in phase 2 as any is
+    /// (ADR-0029). An unused Stream Extension outside a set is an orphan, as
+    /// anywhere. Every other entry is skipped.
     ///
     /// Bounds, each this project's choice. The sets recorded share
     /// [`Limits::deleted_sets`] with the walk's deleted sets and orphans. A
@@ -2224,7 +2211,9 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             examined: 0,
         };
 
-        // Nothing read here records a deleted set, so the count stands.
+        // The range is taken before any set inside is recorded: the walk's
+        // sets are the candidates, and a directory found inside waits in the
+        // queue instead.
         for index in 0..self.deleted.len() {
             let set = self.deleted[index];
             if set.attributes & ATTRIBUTE_DIRECTORY != 0 {
@@ -2333,84 +2322,25 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
                     // of the directory counts as read.
                     while self.next_entry(cursor)?.is_some() {}
                 }
-                TYPE_FILE | TYPE_UNUSED_FILE => self.read_inner_set(cursor, entry, walk)?,
+                TYPE_FILE | TYPE_UNUSED_FILE => {
+                    // Whatever its InUse bits, as macOS leaves them set.
+                    match self.read_deleted_set(cursor, entry, &mut walk.window, true)? {
+                        SetRead::Unusable => walk.read.sets_inside_unusable += 1,
+                        SetRead::Unrecorded => walk.read.sets_inside_unrecorded += 1,
+                        SetRead::Recorded {
+                            directory: Some(source),
+                        } => {
+                            if walk.queue.len() >= self.limits.queued_directories {
+                                walk.read.not_read_bound += 1;
+                            } else {
+                                walk.queue.push_back(source);
+                            }
+                        }
+                        SetRead::Recorded { directory: None } => {}
+                    }
+                }
                 kind if kind == TYPE_STREAM & !TYPE_IN_USE => self.record_orphan(&entry),
                 _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Reads a File set inside a deleted directory: the File entry and the
-    /// secondaries it declares, each whatever its InUse bit. An entry that
-    /// is not a secondary ends the set and is handed back. With every InUse
-    /// bit set again, the set must pass every check a live set does. A
-    /// usable one is recorded for its claim; if it marks a directory, it
-    /// waits to be read in its turn.
-    fn read_inner_set(
-        &mut self,
-        cursor: &mut Cursor,
-        primary: RawEntry,
-        walk: &mut DeletedWalk,
-    ) -> Result<(), ExFatDirectoryError> {
-        // As for a live set: a count too small consumes nothing.
-        if (primary.bytes[1] as usize) < MIN_FILE_SECONDARIES {
-            walk.read.sets_inside_unusable += 1;
-            return Ok(());
-        }
-
-        let window = &mut walk.window;
-        window.clear();
-        window.extend_from_slice(&primary.bytes);
-        let mut complete = true;
-        for _ in 0..primary.bytes[1] {
-            match self.next_entry(cursor)? {
-                Some(entry) if entry.bytes[0] & TYPE_SECONDARY != 0 => {
-                    window.extend_from_slice(&entry.bytes);
-                }
-                Some(entry) => {
-                    cursor.pushed = Some(entry);
-                    complete = false;
-                    break;
-                }
-                None => {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-
-        for entry in window.as_chunks_mut::<ENTRY_BYTES>().0 {
-            entry[0] |= TYPE_IN_USE;
-        }
-        let Some(Ok(file)) = complete.then(|| self.validate_file_set(window)) else {
-            walk.read.sets_inside_unusable += 1;
-            return Ok(());
-        };
-        if self.claimants_recorded() >= self.limits.deleted_sets {
-            walk.read.sets_inside_unrecorded += 1;
-            return Ok(());
-        }
-
-        let (created, modified) = raw_times(&window[..ENTRY_BYTES]);
-        self.inner.push(InnerSet {
-            no_fat_chain: file.no_fat_chain,
-            first_cluster: file.first_cluster,
-            data_length: file.data_length,
-            created,
-            modified,
-        });
-        walk.read.sets_inside_recorded += 1;
-
-        if file.is_directory() {
-            if walk.queue.len() >= self.limits.queued_directories {
-                walk.read.not_read_bound += 1;
-            } else {
-                walk.queue.push_back(DirectorySource::Subdirectory {
-                    first_cluster: file.first_cluster,
-                    data_length: file.data_length,
-                    no_fat_chain: file.no_fat_chain,
-                });
             }
         }
         Ok(())
@@ -2427,13 +2357,13 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
     /// still claims what it reached. An orphan Stream Extension claims the
     /// same way where its first cluster is in the heap and its `DataLength`
     /// is above 0, a run cut at the heap's end; it has no time. A set inside
-    /// a deleted directory claims as a deleted set does, with its two
-    /// times, and is not decided (Decision K).
+    /// a deleted directory is a deleted set (ADR-0029) and claims as one.
     ///
     /// Call it after the walk of every directory whose claims are to count,
     /// and after [`Self::read_deleted_directories`].
-    /// Claims are followed in the order the walk found them, deleted sets
-    /// first, then orphans, then the sets inside deleted directories. Past [`Limits::claimed_runs`] runs, or
+    /// Claims are followed in the order recorded, deleted sets (the walk's,
+    /// then those inside deleted directories) first, then orphans. Past
+    /// [`Limits::claimed_runs`] runs, or
     /// [`CLAIM_LINKS_PER_CLUSTER`] times the volume's clusters in FAT links,
     /// the claimant being followed and every one after it are not recorded:
     /// their claims are unseen, and a deleted set among them is not assessed.
@@ -2458,34 +2388,21 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
                         set.no_fat_chain,
                         Claimant {
                             timed: true,
-                            decided: true,
                             created: set.created.key(),
                             modified: set.modified.key(),
                         },
                     )
-                } else if let Some(orphan) = self.orphans.get(index - sets) {
+                } else {
+                    // `index < total`, so past the sets it is an orphan.
+                    let orphan = self.orphans[index - sets];
                     (
                         orphan.first_cluster,
                         orphan.data_length,
                         orphan.no_fat_chain,
                         Claimant {
                             timed: false,
-                            decided: false,
                             created: None,
                             modified: None,
-                        },
-                    )
-                } else {
-                    let inner = self.inner[index - sets - orphans];
-                    (
-                        inner.first_cluster,
-                        inner.data_length,
-                        inner.no_fat_chain,
-                        Claimant {
-                            timed: true,
-                            decided: false,
-                            created: inner.created.key(),
-                            modified: inner.modified.key(),
                         },
                     )
                 };
@@ -2517,7 +2434,6 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
         Ok(ClaimsAssessed {
             verdicts,
             orphan_streams: claimants.len().saturating_sub(sets).min(orphans) as u64,
-            inner_sets: claimants.len().saturating_sub(sets + orphans) as u64,
             unrecorded: (total - claimants.len()) as u64,
             runs: runs.len() as u64,
             links,
@@ -2662,10 +2578,14 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
         }
 
         let (entries, _) = window.as_chunks_mut::<ENTRY_BYTES>();
-        let unused = entries[0][0] == TYPE_UNUSED_FILE
+        // Only a set read inside a deleted directory may still be marked in
+        // use (ADR-0029 Decision B); for every other an entry in use means
+        // the set was reused since the walk.
+        let ignored = if set.inside { TYPE_IN_USE } else { 0 };
+        let unused = entries[0][0] & !ignored == TYPE_UNUSED_FILE
             && entries[1..]
                 .iter()
-                .all(|e| e[0] & (TYPE_IN_USE | TYPE_SECONDARY) == TYPE_SECONDARY);
+                .all(|e| e[0] & !ignored & (TYPE_IN_USE | TYPE_SECONDARY) == TYPE_SECONDARY);
         if !unused {
             return Ok(Err(SetRefusal::ChangedSinceWalk));
         }
@@ -3017,7 +2937,11 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
                 if kind == TYPE_UNUSED_FILE {
                     summary.unused_file_sets += 1;
                     visit(DirItem::UnusedFileSet { position });
-                    self.read_deleted_set(cursor, entry, window)?;
+                    match self.read_deleted_set(cursor, entry, window, false)? {
+                        SetRead::Unusable => self.deleted_unusable += 1,
+                        SetRead::Unrecorded => self.deleted_unrecorded += 1,
+                        SetRead::Recorded { .. } => {}
+                    }
                 } else if kind == TYPE_STREAM & !TYPE_IN_USE {
                     self.record_orphan(&entry);
                 }
@@ -3153,20 +3077,25 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
     /// in a deleted span is the newer writing and is read as live, and the
     /// set is not usable. With every InUse bit set again, the set must pass
     /// every check a live set does. A usable set is recorded for phase 2.
-    /// One that is not is counted, not recorded: its fields are not trusted,
-    /// so it claims nothing.
+    /// One that is not is not recorded and claims nothing, its fields not
+    /// being trusted; the caller counts it from what is returned.
+    ///
+    /// `inside` is for a set inside a deleted directory (ADR-0029): its
+    /// secondaries are taken whatever their InUse bit, because macOS leaves
+    /// them set, and the record says so.
     fn read_deleted_set(
         &mut self,
         cursor: &mut Cursor,
         primary: RawEntry,
         window: &mut Vec<u8>,
-    ) -> Result<(), ExFatDirectoryError> {
+        inside: bool,
+    ) -> Result<SetRead, ExFatDirectoryError> {
         // As for a live set: a count too small for a File set consumes
         // nothing, so what follows is read as entries of its own.
         if (primary.bytes[1] as usize) < MIN_FILE_SECONDARIES {
-            self.deleted_unusable += 1;
-            return Ok(());
+            return Ok(SetRead::Unusable);
         }
+        let ignored = if inside { TYPE_IN_USE } else { 0 };
 
         window.clear();
         window.extend_from_slice(&primary.bytes);
@@ -3185,7 +3114,8 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             };
             match next {
                 Some(entry)
-                    if entry.bytes[0] & (TYPE_IN_USE | TYPE_SECONDARY) == TYPE_SECONDARY =>
+                    if entry.bytes[0] & !ignored & (TYPE_IN_USE | TYPE_SECONDARY)
+                        == TYPE_SECONDARY =>
                 {
                     window.extend_from_slice(&entry.bytes);
                     if self.deleted_clusters.last() != Some(&entry.position.cluster) {
@@ -3211,14 +3141,12 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             Some(Ok(file)) => file,
             _ => {
                 self.deleted_clusters.truncate(clusters_start);
-                self.deleted_unusable += 1;
-                return Ok(());
+                return Ok(SetRead::Unusable);
             }
         };
         if self.claimants_recorded() >= self.limits.deleted_sets {
             self.deleted_clusters.truncate(clusters_start);
-            self.deleted_unrecorded += 1;
-            return Ok(());
+            return Ok(SetRead::Unrecorded);
         }
 
         let (created, modified) = raw_times(&window[..ENTRY_BYTES]);
@@ -3230,13 +3158,21 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             clusters_len: (self.deleted_clusters.len() - clusters_start) as u8,
             attributes: file.attributes,
             no_fat_chain: file.no_fat_chain,
+            inside,
             first_cluster: file.first_cluster,
             data_length: file.data_length,
             valid_data_length: file.valid_data_length,
             created,
             modified,
         });
-        Ok(())
+        // A directory inside a deleted directory waits to be read in its
+        // turn; one the walk found is read from its own record.
+        let directory = (inside && file.is_directory()).then_some(DirectorySource::Subdirectory {
+            first_cluster: file.first_cluster,
+            data_length: file.data_length,
+            no_fat_chain: file.no_fat_chain,
+        });
+        Ok(SetRead::Recorded { directory })
     }
 
     /// Keeps an orphan Stream Extension for its claim, within the deleted
@@ -4779,6 +4715,7 @@ pub(crate) mod tests {
                 // The archive attribute, which `file` sets.
                 attributes: 0x20,
                 no_fat_chain: false,
+                inside: false,
                 first_cluster: 5,
                 data_length: 1500,
                 valid_data_length: 1500,
@@ -7200,7 +7137,6 @@ pub(crate) mod tests {
         assert_eq!(std::mem::size_of::<ClaimRun>(), 12);
         assert_eq!(MAX_CLAIMED_RUNS * std::mem::size_of::<ClaimRun>(), 12 << 20);
         assert_eq!(std::mem::size_of::<OrphanStream>(), 32);
-        assert_eq!(std::mem::size_of::<InnerSet>(), 32);
         assert_eq!(std::mem::size_of::<Claimant>(), 56);
     }
 
@@ -7254,10 +7190,18 @@ pub(crate) mod tests {
 
     /// What reading the deleted directories counted, and the sets recorded
     /// inside them.
-    fn read_deleted(vol: &mut Vol, limits: Limits) -> (DeletedDirectoriesRead, Vec<InnerSet>) {
+    fn read_deleted(vol: &mut Vol, limits: Limits) -> (DeletedDirectoriesRead, Vec<DeletedSet>) {
         checked(vol, limits, |reader, bitmap| {
             let read = reader.read_deleted_directories(bitmap).expect("reads");
-            (read, reader.inner.clone())
+            (
+                read,
+                reader
+                    .deleted
+                    .iter()
+                    .filter(|s| s.inside)
+                    .copied()
+                    .collect(),
+            )
         })
     }
 
@@ -7276,6 +7220,7 @@ pub(crate) mod tests {
 
         checked(&mut vol, Limits::DEFAULT, |reader, bitmap| {
             let before = (reader.live.len(), reader.deleted.len());
+            let used = reader.deleted_clusters.len() as u32;
             assert_eq!(before.1, 1, "the directory's own set");
             let read = reader.read_deleted_directories(bitmap).expect("reads");
             assert_eq!(
@@ -7283,36 +7228,40 @@ pub(crate) mod tests {
                 DeletedDirectoriesRead {
                     directories_read: 1,
                     clusters_read: 1,
-                    sets_inside_recorded: 2,
                     ..Default::default()
                 }
             );
-            assert_eq!((reader.live.len(), reader.deleted.len()), before);
+            assert_eq!(reader.live.len(), before.0);
             assert!(reader.seen.contains(&20));
             let time = |seconds, utc_offset| RawTime {
                 timestamp: stamp(seconds),
                 ten_ms: 0,
                 utc_offset,
             };
+            // Recorded as deleted sets, after the walk's, each flagged and
+            // with its own position and clusters.
+            let inside = |slot, first_cluster, data_length, created, modified| DeletedSet {
+                position: ExFatPosition { cluster: 20, slot },
+                // Each lies in one cluster, recorded after the walk's.
+                clusters_start: used + (slot / 3) as u32,
+                clusters_len: 1,
+                attributes: 0x20,
+                no_fat_chain: false,
+                inside: true,
+                first_cluster,
+                data_length,
+                valid_data_length: data_length,
+                created,
+                modified,
+            };
             assert_eq!(
-                reader.inner,
-                vec![
-                    InnerSet {
-                        no_fat_chain: false,
-                        first_cluster: 30,
-                        data_length: 1024,
-                        created: time(0, 0x90),
-                        modified: time(4, 0x90),
-                    },
-                    InnerSet {
-                        no_fat_chain: false,
-                        first_cluster: 40,
-                        data_length: 512,
-                        created: time(8, 0x94),
-                        modified: time(8, 0x94),
-                    },
+                reader.deleted[before.1..],
+                [
+                    inside(0, 30, 1024, time(0, 0x90), time(4, 0x90)),
+                    inside(3, 40, 512, time(8, 0x94), time(8, 0x94)),
                 ]
             );
+            assert!(!reader.deleted[..before.1].iter().any(|s| s.inside));
         });
     }
 
@@ -7328,7 +7277,7 @@ pub(crate) mod tests {
             reader.read_deleted_directories(&mut bitmap),
             Err(ExFatDirectoryError::BitmapNotChecked)
         ));
-        assert!(reader.inner.is_empty() && !reader.seen.contains(&20));
+        assert!(!reader.deleted.iter().any(|s| s.inside) && !reader.seen.contains(&20));
         reader.check_bitmap(&mut bitmap).expect("believed");
         let read = reader.read_deleted_directories(&mut bitmap).expect("reads");
         assert_eq!(read.directories_read, 1);
@@ -7434,7 +7383,6 @@ pub(crate) mod tests {
             DeletedDirectoriesRead {
                 directories_read: 1,
                 clusters_read: 2,
-                sets_inside_recorded: 1,
                 not_read_before: 2,
                 ..Default::default()
             }
@@ -7462,7 +7410,6 @@ pub(crate) mod tests {
             DeletedDirectoriesRead {
                 directories_read: 2,
                 clusters_read: 2,
-                sets_inside_recorded: 2,
                 ..Default::default()
             }
         );
@@ -7476,7 +7423,6 @@ pub(crate) mod tests {
             DeletedDirectoriesRead {
                 directories_read: 1,
                 clusters_read: 1,
-                sets_inside_recorded: 1,
                 not_read_in_use: 1,
                 ..Default::default()
             }
@@ -7493,7 +7439,6 @@ pub(crate) mod tests {
             DeletedDirectoriesRead {
                 directories_read: 2,
                 clusters_read: 2,
-                sets_inside_recorded: 2,
                 ..Default::default()
             }
         );
@@ -7507,8 +7452,8 @@ pub(crate) mod tests {
         vol.put(20, 1, &file("after", 31, 512));
 
         checked(&mut vol, Limits::DEFAULT, |reader, bitmap| {
-            let read = reader.read_deleted_directories(bitmap).expect("reads");
-            assert_eq!(read.sets_inside_recorded, 1);
+            reader.read_deleted_directories(bitmap).expect("reads");
+            assert_eq!(reader.deleted.iter().filter(|s| s.inside).count(), 1);
             assert_eq!(
                 reader.orphans,
                 vec![OrphanStream {
@@ -7544,12 +7489,11 @@ pub(crate) mod tests {
                 DeletedDirectoriesRead {
                     directories_read: 1,
                     clusters_read: 1,
-                    sets_inside_recorded: 1,
                     sets_inside_unrecorded: 1,
                     ..Default::default()
                 }
             );
-            assert_eq!((reader.inner.len(), reader.orphans.len()), (1, 0));
+            assert_eq!((reader.deleted.len(), reader.orphans.len()), (2, 0));
             assert_eq!(reader.orphans_unrecorded, 1);
         });
     }
@@ -7572,7 +7516,6 @@ pub(crate) mod tests {
             DeletedDirectoriesRead {
                 directories_read: 1,
                 clusters_read: 1,
-                sets_inside_recorded: 1,
                 sets_inside_unusable: 2,
                 ..Default::default()
             }
@@ -7623,7 +7566,6 @@ pub(crate) mod tests {
             DeletedDirectoriesRead {
                 directories_read: 2,
                 clusters_read: 2,
-                sets_inside_recorded: 2,
                 not_read_bound: 1,
                 ..Default::default()
             }
@@ -7658,10 +7600,11 @@ pub(crate) mod tests {
 
     /// `victim`, a deleted file at cluster 30 created at 4 s, and a file
     /// inside the deleted directory that names cluster 30 too. The
-    /// directory's own set claims cluster 20 alone.
+    /// directory's own set claims cluster 20 alone. Condition 2 decides
+    /// both, whichever is later (T5).
     #[test]
-    fn a_set_inside_a_deleted_directory_is_a_rival_and_is_not_decided() {
-        for (created, verdict) in [(8, Later), (0, Holds)] {
+    fn a_set_inside_a_deleted_directory_is_decided_by_condition_two_both_ways() {
+        for (created, verdicts) in [(8, [Later, Holds, Holds]), (0, [Holds, Holds, Later])] {
             let mut extra = deleted(at_times(file("victim", 30, 512), 4, 4, 0x90));
             extra.extend(deleted(directory("gone", 20, 1)));
             let mut vol = with_root(&extra);
@@ -7673,15 +7616,16 @@ pub(crate) mod tests {
             checked(&mut vol, Limits::DEFAULT, |reader, bitmap| {
                 reader.read_deleted_directories(bitmap).expect("reads");
                 let assessed = reader.assess_claims().expect("the claims are followed");
-                assert_eq!(assessed.verdicts, vec![Some(verdict), Some(Holds)]);
-                assert_eq!((assessed.inner_sets, assessed.unrecorded), (1, 0));
+                assert_eq!(assessed.verdicts, verdicts.map(Some));
+                assert_eq!(assessed.unrecorded, 0);
                 assert_eq!(assessed.runs, 3);
             });
         }
     }
 
-    /// Two runs fit: the two deleted sets'. The set inside is cut, and is
-    /// counted with the claimants not recorded.
+    /// Two runs fit: the two deleted sets'. The set inside is cut: it has
+    /// no verdict, so it is not assessed, and is counted with the claimants
+    /// not recorded (T7).
     #[test]
     fn a_set_inside_past_the_runs_bound_is_counted_unrecorded() {
         let limits = Limits {
@@ -7698,8 +7642,8 @@ pub(crate) mod tests {
         checked(&mut vol, limits, |reader, bitmap| {
             reader.read_deleted_directories(bitmap).expect("reads");
             let assessed = reader.assess_claims().expect("the claims are followed");
-            assert_eq!(assessed.verdicts, vec![Some(Holds), Some(Holds)]);
-            assert_eq!((assessed.inner_sets, assessed.unrecorded), (0, 1));
+            assert_eq!(assessed.verdicts, vec![Some(Holds), Some(Holds), None]);
+            assert_eq!(assessed.unrecorded, 1);
         });
     }
 
@@ -8188,6 +8132,100 @@ pub(crate) mod tests {
                 (Vol::cluster_offset(31), 512)
             ]
         );
+    }
+
+    /// `gone`'s sets inside, decided with content allowed: left marked in
+    /// use as macOS leaves them, and unused, each is recoverable under its
+    /// own name (ADR-0029 Decisions A and B; T1, T2).
+    #[test]
+    fn a_set_inside_a_deleted_directory_is_decided_and_recovered() {
+        for stored in [file("inside", 30, 512), deleted(file("inside", 30, 512))] {
+            let mut vol = with_gone();
+            vol.chain(&[30]);
+            fill_clusters(&mut vol, &[30]);
+            vol.put(20, 0, &stored);
+
+            let (outcomes, _) = decide_all(&mut vol, Limits::DEFAULT, true);
+            assert!(
+                matches!(&outcomes[..], [Outcome::DeletedDirectory { .. }, Outcome::Recoverable { file }]
+                    if file.name == utf16("inside")),
+                "{outcomes:?}"
+            );
+        }
+    }
+
+    /// The set's File entry at slot 14 of cluster 20 and its two secondaries
+    /// at slot 0 of cluster 22, the next of a chain that is not contiguous:
+    /// the clusters recorded are what the re-read follows (T4).
+    #[test]
+    fn a_set_inside_a_deleted_directory_straddling_two_clusters_is_read_again_whole() {
+        let mut vol = with_root(&deleted(directory("gone", 20, 2)));
+        vol.chain(&[20, 22]);
+        vol.chain(&[30]);
+        fill_clusters(&mut vol, &[30]);
+        let set = file("straddler", 30, 512);
+        // No end marker before the set.
+        vol.fill_unused(20);
+        vol.put(20, 14, &set[..2]);
+        vol.put(22, 0, &set[2..]);
+
+        let (outcomes, _) = decide_all(&mut vol, Limits::DEFAULT, true);
+        assert!(
+            matches!(&outcomes[..], [Outcome::DeletedDirectory { .. }, Outcome::Recoverable { file }]
+                if file.name == utf16("straddler")),
+            "{outcomes:?}"
+        );
+    }
+
+    /// Two deleted directories, each holding a set at slot 0: the sets are
+    /// recorded at distinct positions, which is all an artifact's name is
+    /// made of (ADR-0029 Decision F; T8).
+    #[test]
+    fn sets_at_the_same_slot_of_two_deleted_directories_have_distinct_positions() {
+        let mut extra = deleted(directory("one", 20, 1));
+        extra.extend(deleted(directory("two", 21, 1)));
+        let mut vol = with_root(&extra);
+        vol.chain(&[20]);
+        vol.chain(&[21]);
+        vol.put(20, 0, &file("a", 30, 512));
+        vol.put(21, 0, &file("a", 30, 512));
+
+        let (_, inside) = read_deleted(&mut vol, Limits::DEFAULT);
+        let positions: Vec<_> = inside
+            .iter()
+            .map(|s| (s.position.cluster, s.position.slot))
+            .collect();
+        assert_eq!(positions, [(20, 0), (21, 0)]);
+    }
+
+    /// The relaxation of Decision B is for a set inside only: an entry that
+    /// is not a File entry any more, whatever its InUse bit, is a change.
+    /// (A walk set marked in use again is held by
+    /// `a_set_whose_bytes_changed_after_the_walk_is_unusable_on_re_read`.)
+    #[test]
+    fn a_set_inside_that_changed_after_it_was_read_is_unusable_on_re_read() {
+        let mut vol = with_gone();
+        vol.put(20, 0, &file("inside", 30, 512));
+        checked(&mut vol, Limits::DEFAULT, |reader, bitmap| {
+            reader.read_deleted_directories(bitmap).expect("reads");
+            let claims = reader.assess_claims().expect("the claims are followed");
+            let at = Vol::cluster_offset(20);
+            reader.reader.write(at, &[0x81]);
+
+            let decision = reader
+                .decide_deleted_set(1, bitmap, &claims, true)
+                .expect("decides");
+            assert!(
+                matches!(
+                    decision.outcome,
+                    Outcome::UnusableOnReread {
+                        refusal: SetRefusal::ChangedSinceWalk
+                    }
+                ),
+                "{:?}",
+                decision.outcome
+            );
+        });
     }
 
     /// The synthetic volume's 200 clusters give phase 2 a bound of 800

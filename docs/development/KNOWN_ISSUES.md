@@ -548,9 +548,8 @@ EXP-0009's committed images A and B reach no exFAT gap: both report
 kinds on copies of image A it alters in the test:
 
 * deleted sets not assessed (the bitmap zeroed, so it is not believed);
-* deleted sets not usable, claimants not followed, deleted directories
-  unread and deleted sets not examined (deleted sets altered and sealed
-  again);
+* deleted sets not usable, claimants not followed and deleted
+  directories unread (deleted sets altered and sealed again);
 * artifacts not written (a second run into the same directory).
 
 Every other exFAT gap kind is reached only by unit tests on volumes
@@ -612,16 +611,32 @@ Recorded in `ADR-0022` section 14 and Appendix F.
 
 ---
 
-## Files inside deleted exFAT directories are not recovered
+## Files inside some deleted exFAT directories are not recovered
 
-A deleted directory is read only for the claims of the sets inside it,
-so condition 2 sees them; nothing in it is decided or recovered. Each
-usable set inside is counted as a deleted set not examined, a gap, so a
-volume holding one reports `incomplete`. On the Linux-made image of
-`ADR-0022` Appendix F, every deleted file lies in a deleted directory,
-and none is recovered. Recovering them is M16.
+A usable set inside a deleted directory that is read is decided and, with
+`--recover`, recovered as any deleted set is (`ADR-0029`). A deleted
+directory is read only where its set is usable, its allocation is well
+formed, every cluster of it is free in the allocation bitmap and none was
+read as a directory before. What stays unseen, each counted as a gap so
+the volume reports `incomplete`:
 
-Recorded in `ADR-0022` Decision K and Appendix D.
+* a deleted directory that is not read, whose sets are not seen: counted
+  as a deleted directory unread. This is the case of `/.Trashes/501` on
+  eleven of NIST's images, whose clusters are in use again;
+* a deleted directory read in part, because a read bound stopped it: the
+  sets read before the stop are decided, and the directory is still
+  counted as unread;
+* a set inside that is not usable (a checksum that fails, a set cut by
+  another entry), or past the bound on sets recorded: its claim is unseen,
+  counted as a claimant not followed;
+* a directory inside one past the bound on directories waiting to be
+  read: counted as a deleted directory unread.
+
+A set inside that a phase-2 bound or a claims bound leaves undecided is
+counted as a deleted set not assessed. The report does not name the
+deleted directory a set lay in; its position (`c<cluster> s<slot>`) does.
+
+Recorded in `ADR-0022` Decision K and `ADR-0029`.
 
 ---
 

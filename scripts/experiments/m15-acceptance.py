@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """M15 acceptance, ADR-0022 section 14 item 3 and Appendix F, for one image.
 
-Usage: m15-acceptance.py SCRIPTS_DIR IMAGE TABLE STDOUT OUTDIR [ORIGINALS_DIR]
+Usage: m15-acceptance.py [--rule=RULE] SCRIPTS_DIR IMAGE TABLE STDOUT OUTDIR
+       [ORIGINALS_DIR]
 
 TABLE is exp-0011-scan.py --deleted-dirs output for IMAGE; STDOUT is the
 binary's stdout for `IMAGE --recover --output OUTDIR`. For every deleted set
-the scripts decide (not inside a deleted directory), the binary's decision,
-read from its per-set line by position, must equal exp-0011-score-nist.py's
-decide(r, 'moec'). Every set the binary recovers must have one file in
+the scripts decide, the binary's decision, read from its per-set line by
+position, must equal exp-0011-score-nist.py's decide(r, RULE). RULE is
+`moec` by default, with the sets inside deleted directories left out (M15);
+`moe` compares every set, those inside deleted directories included
+(ADR-0029). Every set the binary recovers must have one file in
 OUTDIR whose bytes equal the clusters the scanner lists, up to
 ValidDataLength, then zeros to DataLength; and must be right by ground truth:
 NIST's block tags (or, for macOS's own files, their format) through the
@@ -17,8 +20,13 @@ any failure.
 """
 import contextlib, hashlib, io, os, re, runpy, sys
 
-scripts, image, table, stdout, outdir = sys.argv[1:6]
-originals_dir = sys.argv[6] if len(sys.argv) > 6 else None
+rule = next((a[len('--rule='):] for a in sys.argv if a.startswith('--rule=')), 'moec')
+args = [a for a in sys.argv[1:] if not a.startswith('--rule=')]
+if rule not in ('moec', 'moe'):
+    print(f'FAIL rule {rule}', file=sys.stderr)
+    sys.exit(2)
+scripts, image, table, stdout, outdir = args[:5]
+originals_dir = args[5] if len(args) > 5 else None
 
 sys.argv = [os.path.join(scripts, 'exp-0011-score-nist.py'), image, table]
 with contextlib.redirect_stdout(io.StringIO()):
@@ -74,16 +82,27 @@ if originals_dir:
 
 def right(r, written):
     if originals_dir:
-        key = (r['path'].rstrip('/').rsplit('/', 1)[-1], r['name'])
+        # The scanner marks a deleted directory's name `[deleted]`.
+        key = (r['path'].rstrip('/').rsplit('/', 1)[-1].replace('[deleted]', ''), r['name'])
         want = originals.get(key)
         return want is not None and hashlib.sha256(written).hexdigest() == want, want and 'original'
     t = g['truth'](r)
     return t in ('own', 'own~', 'format-own'), t
 
 fail, n, rec, ok_right = [], 0, 0, 0
-decided = [r for r in g['dels'] if r['deleted'] == '1' and r.get('in_deleted_dir') != '1']
+def decide(r, rule):
+    want = g['decide'](r, rule)
+    # ADR-0022 Appendix H, which exp-0011-score-nist.py does not have: a set
+    # named `._` whose data does not begin with the AppleDouble magic is refused
+    # under condition 3. Under moe only, so the default output stays as it was.
+    if rule == 'moe' and want == 'recover' and r['name'].startswith('._') \
+            and data_of(r)[:4] != bytes([0x00, 0x05, 0x16, 0x07]):
+        return 'refuse:c3'
+    return want
+
+decided = [r for r in g['dels'] if rule == 'moe' or (r['deleted'] == '1' and r.get('in_deleted_dir') != '1')]
 for r in decided:
-    want = g['decide'](r, 'moec')
+    want = decide(r, rule)
     if want == 'unusable':
         continue  # the binary records no unusable set; counted in its summary
     n += 1
