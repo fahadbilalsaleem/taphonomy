@@ -56,20 +56,26 @@ def exp9_truth(ns):
 
 def log_truth(ns, img):
     """Of the sets sharing a cluster, the one the write log says was written last holds it."""
+    log = os.path.splitext(img)[0] + '.log'
+    if not os.path.exists(log):
+        sys.exit(f'--log: no write log {log} beside {img}')
     order = {}
-    for i, line in enumerate(open(img[:-4] + '.log')):
+    for i, line in enumerate(open(log)):
         p = line.rstrip('\n').split('\t')
         if p[0] == 'WROTE':
             order[p[1].lstrip('/')] = i
-    path = lambda r: (('' if r['path'] == '/' else r['path']) + '/' + r['name']).lstrip('/')
+    # The scanner marks a deleted directory's path '[deleted]'; the log does not.
+    path = lambda r: (('' if r['path'] == '/' else r['path']).replace('[deleted]', '') + '/' + r['name']).lstrip('/')
 
     def f(r):
         if path(r) not in order:
             return 'unjudged'
         if r['allocated_clusters']:
             return 'wrong'
-        rivals = (o for o in ns['dels'] if o is not r and not r['cs'].isdisjoint(o['cs']))
-        return 'wrong' if any(order.get(path(o), -1) > order[path(r)] for o in rivals) else 'right'
+        rivals = [o for o in ns['dels'] if o is not r and not r['cs'].isdisjoint(o['cs'])]
+        if any(path(o) not in order for o in rivals):
+            return 'unjudged'  # an unlogged rival has no known write order
+        return 'wrong' if any(order[path(o)] > order[path(r)] for o in rivals) else 'right'
     return f
 
 
@@ -143,9 +149,10 @@ def main(argv):
         for s in ns['dels']:
             t = truth(s)
             d = {r: decide(ns, r, swap, s) for r in RULES}
-            # The committed scorer's own 'moe' must agree with 'today', but for the `._` rule.
+            # The committed scorer's own 'moe' must agree with 'today' both ways, but for the `._` rule.
             m = ns['decide'](s, 'moe')
-            assert (m == 'recover') or d['today'] == 'refuse', (img, s['name'], m)
+            dot = m == 'recover' and d['today'] == 'refuse' and s['name'].startswith('._')
+            assert (m == 'recover') == (d['today'] == 'recover') or dot, (img, s['name'], m, d['today'])
             for r in RULES:
                 part[r][(d[r], t)] += 1
             if d['today'] != d['v3']:
