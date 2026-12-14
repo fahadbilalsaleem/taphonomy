@@ -7,7 +7,15 @@ history.
 
 ## Unreleased
 
-Nothing yet.
+### Changed
+
+- A deleted exFAT set, or a deleted directory read under `ADR-0022`
+  Decision K, whose NoFatChain flag is 0 and whose DataLength needs one
+  cluster, passes condition 4 when that cluster's FAT entry is 0, as a
+  writer that frees the chain on delete leaves it, and is read as a run of
+  one; every other condition is unchanged (`ADR-0030`). Any other value in
+  that entry, a chain of two clusters or more whose first entry is 0, and
+  a live file are refused as before.
 
 ## 0.4.1 - 2026-12-10
 

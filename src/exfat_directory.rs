@@ -2263,6 +2263,18 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             return Ok(());
         }
 
+        // One cluster needs no link, and a writer that frees the chain on
+        // delete leaves 0 (ADR-0030): a run of one, so the cursor never
+        // asks for the link.
+        let unlinked =
+            !no_fat_chain && needed == 1 && matches!(self.fat_link(first)?, Some(Link::Invalid(0)));
+        let no_fat_chain = no_fat_chain || unlinked;
+        let source = DirectorySource::Subdirectory {
+            first_cluster: first,
+            data_length,
+            no_fat_chain,
+        };
+
         let runs = if no_fat_chain {
             if first as u64 + needed - 1 > last {
                 walk.read.not_read_malformed += 1;
@@ -2709,6 +2721,9 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
         // finding.
         match self.check_content_allocation(&file) {
             Ok(()) => {}
+            // One cluster needs no link, and a writer that frees the chain
+            // on delete leaves 0 (ADR-0030). Live files keep section 4.1.3.
+            Err(ExFatContentError::LinkOutOfRange { to: 0, .. }) if needed == 1 => {}
             Err(ExFatContentError::Evidence(e)) => return Err(DeletedSetError::Evidence(e)),
             Err(reason) => return Ok(Outcome::ConditionFour { file, reason }),
         }
@@ -8152,6 +8167,151 @@ pub(crate) mod tests {
                 "{outcomes:?}"
             );
         }
+    }
+
+    /// A deleted set of `length` bytes at cluster 30 whose FAT entry is
+    /// `entry`, decided with content allowed; cluster 30 is marked in use
+    /// when `in_use` (ADR-0030).
+    fn decide_unlinked(length: u64, entry: u32, in_use: bool) -> Outcome {
+        let mut vol = with_root(&deleted(file("one", 30, length)));
+        vol.fat(30, entry);
+        fill_clusters(&mut vol, &[30]);
+        if in_use {
+            mark(&mut vol, &[3], &[30]);
+        }
+        decide_one(&mut vol, true)
+    }
+
+    /// A deleted directory `gone` of one cluster at 20 with FAT entry
+    /// `entry`, holding one set `inside` at cluster 30 (ADR-0030).
+    fn unlinked_gone(entry: u32) -> Vol {
+        let mut vol = with_gone();
+        vol.fat(20, entry);
+        vol.chain(&[30]);
+        fill_clusters(&mut vol, &[30]);
+        vol.put(20, 0, &deleted(file("inside", 30, 512)));
+        vol
+    }
+
+    /// T1: one cluster needs no link, so entry 0 passes condition 4 and
+    /// conditions 1 and 2 decide the set as for an end-of-chain entry.
+    #[test]
+    fn a_one_cluster_set_whose_link_was_freed_is_decided_as_conditions_1_and_2_decide_it() {
+        let outcome = decide_unlinked(512, 0, false);
+        assert!(
+            matches!(&outcome, Outcome::Recoverable { file } if file.name == utf16("one")),
+            "{outcome:?}"
+        );
+        let outcome = decide_unlinked(512, 0, true);
+        assert!(
+            matches!(outcome, Outcome::ConditionOne { cluster: 30, .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// T2: only 0 is accepted; any other value in the entry is refused.
+    #[test]
+    fn a_one_cluster_set_whose_link_is_1_is_refused_under_condition_4() {
+        let outcome = decide_unlinked(512, 1, false);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::ConditionFour {
+                    reason: ExFatContentError::LinkOutOfRange { from: 30, to: 1 },
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    /// T3: for two clusters a zero first link is a missing piece of the
+    /// chain.
+    #[test]
+    fn a_two_cluster_set_whose_first_link_is_0_is_refused_under_condition_4() {
+        let outcome = decide_unlinked(1024, 0, false);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::ConditionFour {
+                    reason: ExFatContentError::LinkOutOfRange { from: 30, to: 0 },
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    /// T4: a deleted directory of one cluster whose link was freed is read,
+    /// and the set inside is decided.
+    #[test]
+    fn a_one_cluster_deleted_directory_whose_link_was_freed_is_read_and_its_set_decided() {
+        let (read, inner) = read_deleted(&mut unlinked_gone(0), Limits::DEFAULT);
+        assert_eq!(
+            read,
+            DeletedDirectoriesRead {
+                directories_read: 1,
+                clusters_read: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(inner.len(), 1);
+
+        let (outcomes, _) = decide_all(&mut unlinked_gone(0), Limits::DEFAULT, true);
+        assert!(
+            matches!(&outcomes[..], [Outcome::DeletedDirectory { .. }, Outcome::Recoverable { file }]
+                if file.name == utf16("inside")),
+            "{outcomes:?}"
+        );
+    }
+
+    /// T5: any other entry is a malformed chain, as before.
+    #[test]
+    fn a_one_cluster_deleted_directory_whose_link_is_1_is_not_read() {
+        let (read, inner) = read_deleted(&mut unlinked_gone(1), Limits::DEFAULT);
+        assert_eq!(
+            read,
+            DeletedDirectoriesRead {
+                not_read_malformed: 1,
+                ..Default::default()
+            }
+        );
+        assert!(inner.is_empty());
+    }
+
+    /// T6: the bitmap still decides: a cluster in use is not read.
+    #[test]
+    fn a_one_cluster_deleted_directory_with_a_freed_link_and_its_cluster_in_use_is_not_read() {
+        let mut vol = unlinked_gone(0);
+        mark(&mut vol, &[3], &[20]);
+        let (read, inner) = read_deleted(&mut vol, Limits::DEFAULT);
+        assert_eq!(
+            read,
+            DeletedDirectoriesRead {
+                not_read_in_use: 1,
+                ..Default::default()
+            }
+        );
+        assert!(inner.is_empty());
+    }
+
+    /// T7: a live file keeps section 4.1.3's rule: its last entry must be
+    /// the end of the chain, even for one cluster.
+    #[test]
+    fn a_live_one_cluster_file_whose_link_is_0_is_still_refused_by_read_content() {
+        let mut vol = Vol::new();
+        vol.fat(60, 0);
+        fill_clusters(&mut vol, &[60]);
+        let read = read_file(&mut vol, &content_file(60, 512, 512, false));
+        assert!(
+            matches!(
+                read.result,
+                Err(ExFatContentError::LinkOutOfRange { from: 60, to: 0 })
+            ),
+            "{:?}",
+            read.result
+        );
+        assert!(read.chunks.is_empty());
     }
 
     /// The set's File entry at slot 14 of cluster 20 and its two secondaries

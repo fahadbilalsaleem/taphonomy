@@ -640,6 +640,49 @@ Recorded in `ADR-0022` Decision K and `ADR-0029`.
 
 ---
 
+## A deleted exFAT set cut by a directory shrink is not usable
+
+exfat-fuse frees a deleted directory's last cluster. A set whose File
+entry lay in the cluster before it has its Stream and Name entries in the
+freed one, so the set is not usable and is counted as a gap. Seen on
+cards written by exfat-fuse with 512-byte clusters
+(`scripts/experiments/exfat-writer-cards.sh`). A join by searching the
+heap for a free cluster that completes the set's checksum was considered
+and not adopted: it needs a search of the whole heap, and a 16-bit
+checksum can be met by another directory's entries by chance.
+
+Recorded in `ADR-0030` section 5.
+
+---
+
+## Overwritten exFAT directory entries leave nothing to recover
+
+When a writer reuses a deleted set's directory slots, nothing of the set
+survives, so no metadata method can recover it.
+
+Recorded in `ADR-0030` section 5.
+
+---
+
+## TexFAT is identified and not analysed
+
+The specification names only Windows CE for TexFAT, and no writer since
+2015 was found. TexFAT is identified and not analysed.
+
+Recorded in `ADR-0030` section 5.
+
+---
+
+## A deleted exFAT set whose checksum fails is not usable
+
+A deleted set whose entry-set checksum fails is not usable and is counted
+as a gap, wherever it lies. No published method shows when such a set can
+be trusted.
+
+Recorded in `ADR-0030` section 5.
+
+---
+
 ## Stale exFAT data that is not zeros is recovered as the file's
 
 A deleted set whose metadata passes every check can lie over clusters
