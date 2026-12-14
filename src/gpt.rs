@@ -622,13 +622,6 @@ fn read_entries(
             });
             continue;
         }
-        // shortcut: the analysis counts a volume's sectors in `u32`, so an
-        // entry reaching past 2 TiB is left out and reported, not analysed;
-        // upgrade when `VolumeExtent` widens.
-        if u32::try_from(start).is_err() || u32::try_from(end - start + 1).is_err() {
-            anomalies.push(Anomaly::GptEntryTooLarge { number, start, end });
-            continue;
-        }
         if start < header.first_usable || end > header.last_usable {
             anomalies.push(Anomaly::GptEntryOutsideUsable {
                 number,
@@ -1545,9 +1538,9 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_beyond_32_bits_of_sectors_is_left_out_by_the_analysis_limit() {
-        // Needs an image of 2 TiB; the rule is tested through the entry
-        // reader with the image size the entry fits.
+    fn an_entry_beyond_32_bits_of_sectors_is_kept() {
+        // Needs an image of 2 TiB; tested through the entry reader with the
+        // image size the entry fits.
         let mut disk = Disk::new();
         disk.entry(0, BASIC_DATA, 100, 199);
         disk.reseal();
@@ -1571,16 +1564,27 @@ mod tests {
         put_u64(&mut raw, 40, u64::from(u32::MAX) + 10);
         let mut anomalies = Vec::new();
         let kept = read_entries(&header, &raw, u64::MAX, &mut anomalies);
-        assert!(kept.is_empty());
+        assert_eq!(anomalies, []);
         assert_eq!(
-            anomalies,
-            [Anomaly::GptEntryTooLarge {
-                number: 1,
-                start: u64::from(u32::MAX) + 1,
-                end: u64::from(u32::MAX) + 10
-            }]
+            kept.iter()
+                .map(|e| (e.start_lba, e.sector_count()))
+                .collect::<Vec<_>>(),
+            [(u64::from(u32::MAX) + 1, 10)]
         );
-        // The same entry shifted under 2^32 is kept.
+        // An entry that starts low but is longer than 2^32 - 1 sectors is
+        // kept as well, with its whole length.
+        put_u64(&mut raw, 32, 5);
+        put_u64(&mut raw, 40, u64::from(u32::MAX) + 10);
+        anomalies.clear();
+        let kept = read_entries(&header, &raw, u64::MAX, &mut anomalies);
+        assert_eq!(anomalies, []);
+        assert_eq!(
+            kept.iter()
+                .map(|e| (e.start_lba, e.sector_count()))
+                .collect::<Vec<_>>(),
+            [(5, u64::from(u32::MAX) + 6)]
+        );
+        // One shifted under 2^32 is kept, as it always was.
         put_u64(&mut raw, 32, 5);
         put_u64(&mut raw, 40, 9);
         anomalies.clear();
@@ -1588,16 +1592,6 @@ mod tests {
             read_entries(&header, &raw, u64::MAX, &mut anomalies).len(),
             1
         );
-        // An entry that starts low but is longer than 2^32 - 1 sectors is
-        // left out as well.
-        put_u64(&mut raw, 32, 5);
-        put_u64(&mut raw, 40, u64::from(u32::MAX) + 10);
-        anomalies.clear();
-        assert!(read_entries(&header, &raw, u64::MAX, &mut anomalies).is_empty());
-        assert!(matches!(
-            anomalies.as_slice(),
-            [Anomaly::GptEntryTooLarge { number: 1, .. }]
-        ));
         let _ = table;
     }
 

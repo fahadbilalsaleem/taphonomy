@@ -62,8 +62,8 @@ fn open_first_partition(name: &str) -> (EvidenceFile, MbrPartition) {
 /// The extent a partition occupies, as the partition table reports it.
 fn extent_of(p: &MbrPartition) -> VolumeExtent {
     VolumeExtent {
-        start_lba: p.start_lba,
-        sector_count: p.sector_count,
+        start_lba: u64::from(p.start_lba),
+        sector_count: u64::from(p.sector_count),
     }
 }
 
@@ -121,7 +121,7 @@ fn volume_larger_than_its_partition_is_refused() {
         parse_fixture("fat32-oversized-volume.img"),
         Err(FatBootError::VolumeExceedsExtent {
             declared_sectors: 200_000,
-            extent_sectors: FIXTURE_TOTAL_SECTORS,
+            extent_sectors: u64::from(FIXTURE_TOTAL_SECTORS),
         }),
         "the extent check must be reached before the FAT sizing check"
     );

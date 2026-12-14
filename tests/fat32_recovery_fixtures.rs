@@ -97,8 +97,8 @@ fn open_volume(name: &str) -> (EvidenceFile, FatBootSector, VolumeExtent) {
     let p = *partitions.first().expect("at least one partition");
 
     let extent = VolumeExtent {
-        start_lba: p.start_lba,
-        sector_count: p.sector_count,
+        start_lba: u64::from(p.start_lba),
+        sector_count: u64::from(p.sector_count),
     };
 
     let mut vbr = [0u8; VBR_SIZE];
@@ -877,7 +877,7 @@ fn a_volume_with_no_backup_boot_sector_has_the_layout_mkfs_wrote() {
 
     let mut vbr = [0u8; VBR_SIZE];
     evidence
-        .read_exact_at(u64::from(extent.start_lba) * SECTOR_SIZE as u64, &mut vbr)
+        .read_exact_at(extent.start_lba * SECTOR_SIZE as u64, &mut vbr)
         .expect("reading the raw boot sector");
 
     let reserved = le16(&vbr, 14);
@@ -936,7 +936,7 @@ fn a_file_is_recovered_from_a_volume_with_no_backup_boot_sector() {
     );
 
     let mut vbr = [0u8; VBR_SIZE];
-    let volume_start = u64::from(extent.start_lba) * SECTOR_SIZE as u64;
+    let volume_start = extent.start_lba * SECTOR_SIZE as u64;
     evidence
         .read_exact_at(volume_start, &mut vbr)
         .expect("reading the raw boot sector");

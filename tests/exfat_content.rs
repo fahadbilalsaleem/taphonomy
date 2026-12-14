@@ -66,8 +66,8 @@ fn read_live_files(image: &Path) -> (BTreeMap<String, Read>, Vec<String>) {
     };
     assert_eq!(partitions.len(), 1, "one partition");
     let extent = VolumeExtent {
-        start_lba: partitions[0].start_lba,
-        sector_count: partitions[0].sector_count,
+        start_lba: u64::from(partitions[0].start_lba),
+        sector_count: u64::from(partitions[0].sector_count),
     };
     let boot = parse_boot_region(&mut evidence, extent).expect("a valid boot region");
     let mut reader = ExFatReader::new(&mut evidence, &boot, extent, Limits::DEFAULT);

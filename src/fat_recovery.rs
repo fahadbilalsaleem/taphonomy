@@ -692,8 +692,8 @@ mod tests {
     use crate::fat_directory::{NAME_LEN, Place};
     use crate::hash::Sha256Digest;
 
-    const START_LBA: u32 = 2048;
-    const TOTAL_SECTORS: u32 = 129_024;
+    const START_LBA: u64 = 2048;
+    const TOTAL_SECTORS: u64 = 129_024;
 
     /// Byte offset of the first FAT, and of the second.
     const FAT0_BASE: u64 = 1_064_960;
@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(boot.geometry.cluster_count, DATA_CLUSTERS);
         assert_eq!(boot.geometry.cluster_bytes(), 512);
         assert_eq!(
-            (START_LBA as u64 + boot.geometry.reserved_sectors as u64) * 512,
+            (START_LBA + boot.geometry.reserved_sectors as u64) * 512,
             FAT0_BASE
         );
         assert_eq!(FAT0_BASE + boot.geometry.fat_size as u64 * 512, FAT1_BASE);

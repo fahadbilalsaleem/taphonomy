@@ -21,6 +21,7 @@
 use std::fmt;
 
 use crate::fat::{self, FatGeometry};
+use crate::partition::SECTOR_SIZE;
 
 /// Bytes in a volume boot record.
 pub const VBR_SIZE: usize = 512;
@@ -38,9 +39,23 @@ pub const VBR_SIZE: usize = 512;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VolumeExtent {
     /// First sector of the volume, relative to the start of the evidence.
-    pub start_lba: u32,
+    pub start_lba: u64,
     /// Length of the volume in sectors.
-    pub sector_count: u32,
+    pub sector_count: u64,
+}
+
+impl VolumeExtent {
+    /// Byte offset of the volume's first sector, or `None` where it does not
+    /// fit 64 bits. The analysis builds only extents that lie inside the
+    /// evidence, but the fields are public and the evidence is untrusted.
+    pub const fn start_byte(&self) -> Option<u64> {
+        self.start_lba.checked_mul(SECTOR_SIZE as u64)
+    }
+
+    /// Length of the volume in bytes, or `None` where it does not fit 64 bits.
+    pub const fn length_bytes(&self) -> Option<u64> {
+        self.sector_count.checked_mul(SECTOR_SIZE as u64)
+    }
 }
 
 pub(crate) const OFF_JUMP: usize = 0x00;

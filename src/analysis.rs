@@ -1176,8 +1176,8 @@ pub fn run<R: EvidenceReader>(
                                     break;
                                 }
                                 let extent = VolumeExtent {
-                                    start_lba: p.start_lba,
-                                    sector_count: p.sector_count,
+                                    start_lba: u64::from(p.start_lba),
+                                    sector_count: u64::from(p.sector_count),
                                 };
                                 report_partition(
                                     evidence,
@@ -1257,7 +1257,8 @@ fn report_partition<R: EvidenceReader>(
     sink: &mut dyn Sink,
 ) {
     let mut vbr = [0u8; VBR_SIZE];
-    let start_byte = u64::from(extent.start_lba) * SECTOR_SIZE as u64;
+    // Saturated, not wrapped: a saturated offset is never a valid read.
+    let start_byte = extent.start_byte().unwrap_or(u64::MAX);
     if let Err(e) = evidence.read_exact_at(start_byte, &mut vbr) {
         sink.record(Event::PartitionUnread {
             partition: number,
@@ -1333,21 +1334,12 @@ fn report_gpt<R: EvidenceReader>(
                 if sink.stopped() {
                     break;
                 }
-                // `gpt` keeps only entries whose first sector and length
-                // fit `u32`, so neither conversion fails; an entry that
-                // somehow did would be skipped, not analysed wrongly.
-                let (Ok(start_lba), Ok(sector_count)) = (
-                    u32::try_from(entry.start_lba),
-                    u32::try_from(entry.sector_count()),
-                ) else {
-                    continue;
-                };
                 report_partition(
                     evidence,
                     entry.number,
                     VolumeExtent {
-                        start_lba,
-                        sector_count,
+                        start_lba: entry.start_lba,
+                        sector_count: entry.sector_count(),
                     },
                     None,
                     entry.is_basic_data(),
@@ -1378,16 +1370,10 @@ struct Site {
 }
 
 /// The extent of a volume that is the whole image.
-///
-/// shortcut: an image past 2 TiB (`u32::MAX` sectors) is given the extent
-/// of its first 2 TiB, because `VolumeExtent` counts in `u32`. A volume
-/// whose own geometry reaches past that is then refused as larger than its
-/// extent, a reported gap rather than a wrong analysis; upgrade when
-/// `VolumeExtent` widens.
 fn whole_image_extent(image_sectors: u64) -> VolumeExtent {
     VolumeExtent {
         start_lba: 0,
-        sector_count: u32::try_from(image_sectors).unwrap_or(u32::MAX),
+        sector_count: image_sectors,
     }
 }
 
@@ -2400,10 +2386,10 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_image_past_two_tebibytes_is_given_the_extent_of_its_first_two() {
+    fn a_whole_image_past_two_tebibytes_is_given_the_extent_of_all_of_it() {
         let past = u64::from(u32::MAX) + 1;
 
-        assert_eq!(whole_image_extent(past).sector_count, u32::MAX);
+        assert_eq!(whole_image_extent(past).sector_count, past);
         assert_eq!(whole_image_extent(past).start_lba, 0);
         assert_eq!(whole_image_extent(131_072).sector_count, 131_072);
     }
@@ -2525,8 +2511,8 @@ mod tests {
     // such cluster free. The offsets are written out, as `fat_directory`'s
     // tests write them, from the geometry of `crate::fat::tests::fat32_sector`.
 
-    const START_LBA: u32 = 2048;
-    const TOTAL_SECTORS: u32 = 129_024;
+    const START_LBA: u64 = 2048;
+    const TOTAL_SECTORS: u64 = 129_024;
     const FAT0_BASE: u64 = 1_064_960;
     const CLUSTER2_BASE: u64 = 2_081_792;
     const CLUSTER_BYTES: u64 = 512;
@@ -2687,7 +2673,7 @@ mod tests {
         };
         let extent = VolumeExtent {
             start_lba: 0,
-            sector_count: total,
+            sector_count: u64::from(total),
         };
         let boot = parse_boot_sector(&fat1216_sector(fat16), extent)
             .expect("the synthetic boot sector is valid");
@@ -2993,12 +2979,16 @@ mod tests {
             .read_exact_at(0, &mut mbr)
             .expect("reading the MBR");
         let extent = VolumeExtent {
-            start_lba: u32::from_le_bytes(mbr[454..458].try_into().expect("four bytes")),
-            sector_count: u32::from_le_bytes(mbr[458..462].try_into().expect("four bytes")),
+            start_lba: u64::from(u32::from_le_bytes(
+                mbr[454..458].try_into().expect("four bytes"),
+            )),
+            sector_count: u64::from(u32::from_le_bytes(
+                mbr[458..462].try_into().expect("four bytes"),
+            )),
         };
         let mut vbr = [0u8; VBR_SIZE];
         evidence
-            .read_exact_at(u64::from(extent.start_lba) * 512, &mut vbr)
+            .read_exact_at(extent.start_lba * 512, &mut vbr)
             .expect("reading the boot sector");
         let boot = parse_boot_sector(&vbr, extent).expect("the fixture's boot sector is valid");
         (evidence, boot, extent)
@@ -3097,5 +3087,203 @@ mod tests {
         };
 
         assert_eq!(counts.coverage(), Coverage::Incomplete);
+    }
+
+    /// What `run` said about a disk, as lines: only the partition table's
+    /// events and the anomalies, so a test reads as a transcript.
+    struct Heard(Vec<String>);
+
+    impl Sink for Heard {
+        fn record(&mut self, event: Event<'_>) {
+            match event {
+                Event::GptPartitionListed(e) => {
+                    self.0
+                        .push(format!("listed {} {}", e.start_lba, e.sector_count()))
+                }
+                Event::PartitionIdentified { partition, .. } => {
+                    self.0.push(format!("identified {partition}"))
+                }
+                Event::ExFatBootRegion(boot) => {
+                    self.0.push("exfat boot region".to_string());
+                    for o in &boot.observations {
+                        // The only observation there is.
+                        let crate::exfat_boot::ExFatObservation::VolumeShorterThanPartition {
+                            partition_bytes,
+                            ..
+                        } = o;
+                        self.0.push(format!("extent bytes {partition_bytes}"));
+                    }
+                }
+                Event::Anomalies(anomalies) => self
+                    .0
+                    .extend(anomalies.iter().map(|a| format!("anomaly {a}"))),
+                _ => {}
+            }
+        }
+    }
+
+    const PAST_TWO_TEBIBYTES: u64 = 10_737_418_240; // 2.5 TiB in sectors
+
+    /// A GPT disk of 2.5 TiB that holds only what a test writes: a protective
+    /// MBR, both headers with one basic-data entry at `start`, `count`
+    /// sectors long, and `volume` at its first sector. No file that size.
+    fn gpt_disk_past_two_tebibytes(start: u64, count: u64, volume: &[u8]) -> MemoryImage {
+        use crate::gpt::{BASIC_DATA, crc32};
+
+        let sectors = PAST_TWO_TEBIBYTES;
+        let mut image = MemoryImage::new(sectors * 512);
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = 0xEE;
+        mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        mbr[510..].copy_from_slice(&[0x55, 0xAA]);
+        image.write(0, &mbr);
+
+        let mut array = vec![0u8; 128 * 128];
+        array[..16].copy_from_slice(&BASIC_DATA);
+        array[16] = 0x11;
+        array[32..40].copy_from_slice(&start.to_le_bytes());
+        array[40..48].copy_from_slice(&(start + count - 1).to_le_bytes());
+        for (lba, alternate, array_lba) in [(1, sectors - 1, 2), (sectors - 1, 1, sectors - 33)] {
+            let mut header = [0u8; 512];
+            header[..8].copy_from_slice(b"EFI PART");
+            header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            header[12..16].copy_from_slice(&92u32.to_le_bytes());
+            header[24..32].copy_from_slice(&lba.to_le_bytes());
+            header[32..40].copy_from_slice(&alternate.to_le_bytes());
+            header[40..48].copy_from_slice(&34u64.to_le_bytes());
+            header[48..56].copy_from_slice(&(sectors - 34).to_le_bytes());
+            header[56..72].copy_from_slice(&[0x5A; 16]);
+            header[72..80].copy_from_slice(&array_lba.to_le_bytes());
+            header[80..84].copy_from_slice(&128u32.to_le_bytes());
+            header[84..88].copy_from_slice(&128u32.to_le_bytes());
+            header[88..92].copy_from_slice(&crc32(&array).to_le_bytes());
+            let crc = crc32(&header[..92]);
+            header[16..20].copy_from_slice(&crc.to_le_bytes());
+            image.write(lba * 512, &header);
+            image.write(array_lba * 512, &array);
+        }
+        image.write(start * 512, volume);
+        image
+    }
+
+    /// A GPT partition that starts and ends past 2 TiB is listed and its
+    /// volume is analysed; the analysis once left it out and reported it.
+    #[test]
+    fn a_gpt_partition_past_two_tebibytes_is_analysed() {
+        let start = (1u64 << 32) + 8192;
+        let mut image =
+            gpt_disk_past_two_tebibytes(start, 30_592, &crate::exfat_boot::tests::valid());
+        let mut heard = Heard(Vec::new());
+
+        let counts = run(
+            &mut image,
+            PAST_TWO_TEBIBYTES * 512,
+            reporting(),
+            &mut heard,
+        );
+
+        assert!(
+            heard.0.contains(&format!("listed {start} 30592")),
+            "{:?}",
+            heard.0
+        );
+        assert!(
+            heard.0.contains(&"identified 1".to_string()),
+            "{:?}",
+            heard.0
+        );
+        // Its boot region was read where the table says it is.
+        assert!(
+            heard.0.contains(&"exfat boot region".to_string()),
+            "{:?}",
+            heard.0
+        );
+        assert!(
+            !heard
+                .0
+                .iter()
+                .any(|l| l.contains("beyond what the analysis counts")),
+            "{:?}",
+            heard.0
+        );
+        assert_eq!(counts.partitions_anomalous(), 0);
+        assert_eq!(counts.partition_unread(), 0);
+    }
+
+    /// The same partition, 2 TiB in length: it starts low and ends past 2 TiB.
+    #[test]
+    fn a_gpt_partition_longer_than_two_tebibytes_is_analysed() {
+        let count = (1u64 << 32) + 30_592;
+        let mut image =
+            gpt_disk_past_two_tebibytes(2048, count, &crate::exfat_boot::tests::valid());
+        let mut heard = Heard(Vec::new());
+
+        let counts = run(
+            &mut image,
+            PAST_TWO_TEBIBYTES * 512,
+            reporting(),
+            &mut heard,
+        );
+
+        assert!(
+            heard.0.contains(&format!("listed 2048 {count}")),
+            "{:?}",
+            heard.0
+        );
+        // The volume is compared with the whole extent, not a truncation of it.
+        assert!(
+            heard.0.contains(&format!("extent bytes {}", count * 512)),
+            "{:?}",
+            heard.0
+        );
+        assert!(
+            heard.0.contains(&"identified 1".to_string()),
+            "{:?}",
+            heard.0
+        );
+        assert_eq!(counts.partitions_anomalous(), 0);
+    }
+
+    /// A volume at sector 0 of an image past 2 TiB is given the whole image
+    /// as its extent, and its own length past 2 TiB is no longer refused.
+    #[test]
+    fn a_bare_volume_in_an_image_past_two_tebibytes_has_the_whole_image_as_its_extent() {
+        assert_eq!(
+            whole_image_extent(PAST_TWO_TEBIBYTES),
+            VolumeExtent {
+                start_lba: 0,
+                sector_count: PAST_TWO_TEBIBYTES
+            }
+        );
+    }
+
+    /// The extent's fields are public: a start no offset can name makes the
+    /// first read fail, and the partition is reported unread, never read
+    /// from a wrapped offset.
+    #[test]
+    fn an_extent_no_offset_can_name_is_a_partition_unread() {
+        let mut image = MemoryImage::new(1 << 20);
+        let mut counts = RunCounts::default();
+        let mut heard = Heard(Vec::new());
+        let extent = VolumeExtent {
+            // 2^55 sectors of 512 bytes wrap to 0 bytes; one more to sector 1.
+            start_lba: (1 << 55) + 1,
+            sector_count: 1,
+        };
+
+        report_partition(
+            &mut image,
+            1,
+            extent,
+            None,
+            false,
+            reporting(),
+            &mut counts,
+            &mut heard,
+        );
+
+        assert_eq!(counts.partition_unread(), 1);
+        assert_eq!(counts.volumes_analysed(), 0);
     }
 }

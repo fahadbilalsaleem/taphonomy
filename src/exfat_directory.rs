@@ -67,7 +67,6 @@ use crate::evidence::EvidenceReader;
 use crate::exfat_boot::ExFatBootSector;
 use crate::exfat_claims::{self, ClaimRun, Claimant, ConditionTwo};
 use crate::filesystem::{VolumeExtent, le_u16, le_u32};
-use crate::partition::SECTOR_SIZE;
 
 /// Bytes in a directory entry. Section 6.
 pub const ENTRY_BYTES: usize = 32;
@@ -1712,7 +1711,8 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
         Self {
             reader,
             boot,
-            volume_start: extent.start_lba as u64 * SECTOR_SIZE as u64,
+            // Saturated, not wrapped: a saturated offset is never a valid read.
+            volume_start: extent.start_byte().unwrap_or(u64::MAX),
             limits,
             seen: HashSet::new(),
             // At most 4096 bytes: `bytes_per_sector_shift` is at most 12.
@@ -3606,7 +3606,9 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
     fn cluster_offset(&self, cluster: u32) -> u64 {
         let sectors = self.boot.cluster_heap_offset as u64
             + (cluster as u64 - 2) * (1u64 << self.boot.sectors_per_cluster_shift);
-        self.volume_start + (sectors << self.boot.bytes_per_sector_shift)
+        // Saturated, not wrapped: a saturated offset is never a valid read.
+        self.volume_start
+            .saturating_add(sectors << self.boot.bytes_per_sector_shift)
     }
 
     /// What the FAT says about `cluster`, reading its sector if it is not the
@@ -3630,7 +3632,10 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             // Cleared first: a failed read must not leave the old index
             // naming bytes that are no longer there.
             self.fat_sector_index = None;
-            let offset = self.volume_start + ((self.boot.fat_offset as u64 + sector) << shift);
+            // Saturated, not wrapped: a saturated offset is never a valid read.
+            let offset = self
+                .volume_start
+                .saturating_add((self.boot.fat_offset as u64 + sector) << shift);
             self.reader.read_exact_at(offset, &mut self.fat_sector)?;
             self.fat_sector_index = Some(sector);
         }
@@ -3984,6 +3989,41 @@ pub(crate) mod tests {
             first_cluster: first,
             data_length,
         }
+    }
+
+    #[test]
+    fn a_volume_past_two_tebibytes_is_addressed_two_tebibytes_further_on() {
+        let low = {
+            let mut vol = Vol::new();
+            let boot = vol.boot.clone();
+            ExFatReader::new(&mut vol.image, &boot, extent(), Limits::DEFAULT).cluster_offset(5)
+        };
+        let mut vol = Vol::new();
+        let boot = vol.boot.clone();
+        let high_extent = VolumeExtent {
+            start_lba: extent().start_lba + (1 << 32),
+            sector_count: extent().sector_count,
+        };
+        let reader = ExFatReader::new(&mut vol.image, &boot, high_extent, Limits::DEFAULT);
+
+        assert_eq!(reader.cluster_offset(5), low + (1 << 41));
+    }
+
+    /// The extent's fields are public: a start no offset can name saturates,
+    /// and a saturated offset is read nowhere, so the read fails.
+    #[test]
+    fn an_extent_no_offset_can_name_is_read_nowhere() {
+        let mut vol = Vol::new();
+        let boot = vol.boot.clone();
+        let huge = VolumeExtent {
+            // 2^55 sectors of 512 bytes wrap to byte 0.
+            start_lba: 1 << 55,
+            sector_count: 1,
+        };
+        let mut reader = ExFatReader::new(&mut vol.image, &boot, huge, Limits::DEFAULT);
+
+        assert_eq!(reader.cluster_offset(5), u64::MAX);
+        assert!(reader.fat_link(5).is_err());
     }
 
     #[test]

@@ -219,11 +219,6 @@ pub enum Anomaly {
         end: u64,
         image_sectors: u64,
     },
-    GptEntryTooLarge {
-        number: u16,
-        start: u64,
-        end: u64,
-    },
     GptEntryOutsideUsable {
         number: u16,
         start: u64,
@@ -247,7 +242,6 @@ impl Anomaly {
                 | Anomaly::ZeroLengthPartition { .. }
                 | Anomaly::GptEntryStartsAfterEnd { .. }
                 | Anomaly::GptEntryBeyondEnd { .. }
-                | Anomaly::GptEntryTooLarge { .. }
         )
     }
 }
@@ -320,10 +314,6 @@ impl fmt::Display for Anomaly {
             } => write!(
                 f,
                 "GPT entry {number} claims sectors {start}..={end} but evidence has {image_sectors} sectors; left out"
-            ),
-            Anomaly::GptEntryTooLarge { number, start, end } => write!(
-                f,
-                "GPT entry {number} (sectors {start}..={end}) is beyond what the analysis counts; left out"
             ),
             Anomaly::GptEntryOutsideUsable {
                 number,
@@ -1365,11 +1355,6 @@ mod tests {
                 end: 40,
                 image_sectors: 9,
             },
-            Anomaly::GptEntryTooLarge {
-                number: 1,
-                start: 5,
-                end: 40,
-            },
             Anomaly::GptEntryOutsideUsable {
                 number: 1,
                 start: 5,
@@ -1390,7 +1375,7 @@ mod tests {
             .iter()
             .filter(|a| a.leaves_partition_out())
             .count();
-        assert_eq!(left_out, 3, "the three GPT entries left out are gaps");
+        assert_eq!(left_out, 2, "the two GPT entries left out are gaps");
     }
 
     #[test]

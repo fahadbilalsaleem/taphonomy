@@ -40,14 +40,14 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut extents = vec![VolumeExtent {
         start_lba: 0,
-        sector_count: u32::try_from(image.len / SECTOR).unwrap_or(u32::MAX),
+        sector_count: image.len / SECTOR,
     }];
     if let Ok(outcome) = parse_mbr(&sector, image.len / SECTOR)
         && let PartitionTable::Mbr { partitions, .. } = outcome.table
     {
         extents.extend(partitions.iter().map(|p| VolumeExtent {
-            start_lba: p.start_lba,
-            sector_count: p.sector_count,
+            start_lba: u64::from(p.start_lba),
+            sector_count: u64::from(p.sector_count),
         }));
     }
 

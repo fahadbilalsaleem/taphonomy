@@ -596,9 +596,10 @@ leaves nothing to analyse:
 * a GPT with 4096-byte logical blocks;
 * a disk on which neither the primary nor the backup header passes the
   checks of `ADR-0025` Decision C;
-* an entry that starts after it ends, lies past the image, or reaches
-  past 2 TiB (the analysis counts a volume's sectors in 32 bits), each
-  reported and counted as a partition declared and not analysed.
+* an entry that starts after it ends or lies past the image, each
+  reported and counted as a partition declared and not analysed. An
+  entry past 2 TiB is analysed: a volume's sectors are counted in 64
+  bits (`ADR-0025` Decision E recorded a 32-bit limit, since lifted).
 
 A mismatch between a partition's type GUID and the filesystem found is
 not reported (`ADR-0025` section 8), and the part of a partition that

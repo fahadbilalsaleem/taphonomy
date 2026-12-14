@@ -484,8 +484,9 @@ pub fn parse_boot_region<R: EvidenceReader>(
     reader: &mut R,
     extent: VolumeExtent,
 ) -> Result<ExFatBootSector, ExFatBootFailure> {
-    let start = extent.start_lba as u64 * SECTOR_SIZE as u64;
-    let available = extent.sector_count as u64 * SECTOR_SIZE as u64;
+    // A saturated offset is never a valid read: the read below fails.
+    let start = extent.start_byte().unwrap_or(u64::MAX);
+    let available = extent.length_bytes().unwrap_or(u64::MAX);
 
     let mut head = [0u8; SECTOR_SIZE];
     if available < SECTOR_SIZE as u64 {
@@ -563,7 +564,7 @@ fn search_backup<R: EvidenceReader>(
     main_error: ExFatError,
     backup_error: ExFatError,
 ) -> Result<ExFatBootSector, ExFatBootFailure> {
-    let available = extent.sector_count as u64 * SECTOR_SIZE as u64;
+    let available = extent.length_bytes().unwrap_or(u64::MAX);
 
     // `None` is a valid candidate that declares two FATs.
     let mut passed: Vec<(u8, Option<ExFatBootSector>)> = Vec::new();
@@ -584,7 +585,8 @@ fn search_backup<R: EvidenceReader>(
         // Bounded: twelve sectors of at most 4096 bytes.
         let mut region = vec![0u8; region_bytes as usize];
         reader
-            .read_exact_at(start + region_bytes, &mut region)
+            // Saturated, not wrapped: a saturated offset is never a valid read.
+            .read_exact_at(start.saturating_add(region_bytes), &mut region)
             .map_err(ExFatBootFailure::Unreadable)?;
 
         if region[OFF_BYTES_PER_SECTOR_SHIFT] != shift {
@@ -634,7 +636,7 @@ fn read_and_validate<R: EvidenceReader>(
     which: BootRegion,
     extent: VolumeExtent,
 ) -> Result<Result<ExFatBootSector, ExFatError>, ExFatBootFailure> {
-    let available = extent.sector_count as u64 * SECTOR_SIZE as u64;
+    let available = extent.length_bytes().unwrap_or(u64::MAX);
     let required = region_offset + region_bytes;
 
     if required > available {
@@ -647,7 +649,8 @@ fn read_and_validate<R: EvidenceReader>(
     // Bounded: `region_bytes` is twelve sectors of at most 4096 bytes.
     let mut region = vec![0u8; region_bytes as usize];
     reader
-        .read_exact_at(start + region_offset, &mut region)
+        // Saturated, not wrapped: a saturated offset is never a valid read.
+        .read_exact_at(start.saturating_add(region_offset), &mut region)
         .map_err(ExFatBootFailure::Unreadable)?;
 
     Ok(validate_region(&region, which, extent))
@@ -790,7 +793,7 @@ pub fn validate_region(
     // partition table counts 512-byte sectors. In u128, because a declared
     // length of nearly 2^64 sectors of 4096 bytes does not fit in u64.
     let volume_bytes = (geometry.volume_length as u128) << shift;
-    let partition_bytes = extent.sector_count as u64 * SECTOR_SIZE as u64;
+    let partition_bytes = extent.length_bytes().unwrap_or(u64::MAX);
     let mut observations = Vec::new();
     if volume_bytes > partition_bytes as u128 {
         return Err(ExFatError::VolumeLongerThanPartition {
@@ -983,12 +986,12 @@ pub(crate) mod tests {
 
     /// The geometry of EXP-0009's volumes: 4 KiB clusters, 3,792 of them.
     const VOLUME_LENGTH: u64 = 30_592;
-    const START_LBA: u32 = 128;
+    const START_LBA: u64 = 128;
 
     pub(crate) fn extent() -> VolumeExtent {
         VolumeExtent {
             start_lba: START_LBA,
-            sector_count: VOLUME_LENGTH as u32,
+            sector_count: VOLUME_LENGTH,
         }
     }
 
@@ -1021,7 +1024,7 @@ pub(crate) mod tests {
         let mut r = vec![0u8; 12 * 512];
         r[OFF_JUMP..OFF_JUMP + 3].copy_from_slice(&JUMP_BOOT);
         r[OFF_FILE_SYSTEM_NAME..OFF_FILE_SYSTEM_NAME + 8].copy_from_slice(&FILE_SYSTEM_NAME);
-        put_u64(&mut r, 64, START_LBA as u64);
+        put_u64(&mut r, 64, START_LBA);
         put_u64(&mut r, OFF_VOLUME_LENGTH, VOLUME_LENGTH);
         put_u32(&mut r, OFF_FAT_OFFSET, 128);
         put_u32(&mut r, OFF_FAT_LENGTH, 32);
@@ -1419,7 +1422,7 @@ pub(crate) mod tests {
     fn a_volume_shorter_than_its_partition_is_observed() {
         let longer = VolumeExtent {
             start_lba: START_LBA,
-            sector_count: VOLUME_LENGTH as u32 + 100,
+            sector_count: VOLUME_LENGTH + 100,
         };
 
         let boot = validate_region(&valid(), BootRegion::Main, longer)
@@ -1502,7 +1505,7 @@ pub(crate) mod tests {
     /// An image holding `region` as the main and `backup` as the backup
     /// region, at the partition's start.
     fn image_with(main: &[u8], backup: &[u8]) -> MemoryImage {
-        let start = START_LBA as u64 * 512;
+        let start = START_LBA * 512;
         let mut image = MemoryImage::new(start + VOLUME_LENGTH * 512);
         image.write(start, main);
         image.write(start + 12 * 512, backup);
@@ -1549,7 +1552,7 @@ pub(crate) mod tests {
     /// An image with `backup` at the start of the backup region of sectors
     /// `1 << shift` bytes long, and `main` at the volume's start.
     fn image_with_backup_at(main: &[u8], backup: &[u8], shift: u8) -> MemoryImage {
-        let start = START_LBA as u64 * 512;
+        let start = START_LBA * 512;
         let mut image = MemoryImage::new(start + VOLUME_LENGTH * 512);
         image.write(start, main);
         image.write(start + (12u64 << shift), backup);
@@ -1609,7 +1612,7 @@ pub(crate) mod tests {
 
     #[test]
     fn two_valid_candidates_are_refused_as_ambiguous() {
-        let start = START_LBA as u64 * 512;
+        let start = START_LBA * 512;
         let mut image = MemoryImage::new(start + VOLUME_LENGTH * 512);
         image.write(start + (12 << 9), &valid());
         image.write(start + (12 << 12), &valid_4096());
@@ -1652,7 +1655,7 @@ pub(crate) mod tests {
     /// An image holding each `(offset, bytes)` pair, the offset counted from
     /// the volume's start.
     pub(crate) fn image_with_regions(regions: &[(u64, &[u8])]) -> MemoryImage {
-        let start = START_LBA as u64 * 512;
+        let start = START_LBA * 512;
         let mut image = MemoryImage::new(start + VOLUME_LENGTH * 512);
         for (offset, bytes) in regions {
             image.write(start + offset, bytes);
@@ -1868,5 +1871,83 @@ pub(crate) mod tests {
             seal(&mut r);
             let _ = validate_region(&r, BootRegion::Main, extent());
         }
+    }
+
+    /// A volume whose own length is past 2 TiB is accepted by an extent that
+    /// holds it; an extent cut at 2^32 - 1 sectors, as the analysis once
+    /// gave every image, refuses it as longer than its partition.
+    #[test]
+    fn a_volume_longer_than_two_tebibytes_is_accepted_by_an_extent_that_holds_it() {
+        let length = (1u64 << 32) + VOLUME_LENGTH;
+        let mut main = valid();
+        // A FAT long enough for every cluster of such a volume, then the heap.
+        let fat_sectors = 1u32 << 22;
+        let heap = 128 + fat_sectors;
+        put_u64(&mut main, OFF_VOLUME_LENGTH, length);
+        put_u32(&mut main, OFF_FAT_LENGTH, fat_sectors);
+        put_u32(&mut main, OFF_CLUSTER_HEAP_OFFSET, heap);
+        put_u32(
+            &mut main,
+            OFF_CLUSTER_COUNT,
+            ((length - u64::from(heap)) >> 3) as u32,
+        );
+        seal(&mut main);
+        let placed = |extent: VolumeExtent| {
+            let mut image = MemoryImage::new((extent.start_lba + extent.sector_count) * 512);
+            image.write(extent.start_lba * 512, &main);
+            image
+        };
+        let holds = VolumeExtent {
+            start_lba: START_LBA,
+            sector_count: length,
+        };
+        let cut = VolumeExtent {
+            start_lba: START_LBA,
+            sector_count: u64::from(u32::MAX),
+        };
+
+        let boot = parse_boot_region(&mut placed(holds), holds).expect("the extent holds it");
+        assert_eq!(boot.volume_length, length);
+        assert!(matches!(
+            parse_boot_region(&mut placed(cut), cut),
+            Err(ExFatBootFailure::Rejected {
+                main: ExFatError::VolumeLongerThanPartition { .. },
+                ..
+            })
+        ));
+    }
+
+    /// The extent's fields are public: one no offset can name is refused or
+    /// read nowhere, never wrapped to a different place.
+    #[test]
+    fn an_extent_no_offset_can_name_is_read_nowhere() {
+        let mut image = image_with_regions(&[(0, &valid())]);
+        let start_unnameable = VolumeExtent {
+            // 2^55 sectors of 512 bytes wrap to 0 bytes: back to a valid read.
+            start_lba: (1 << 55) + START_LBA,
+            sector_count: VOLUME_LENGTH,
+        };
+        let length_unnameable = VolumeExtent {
+            start_lba: START_LBA,
+            // The length in bytes wraps to 0 and saturates to `u64::MAX`.
+            sector_count: 1 << 55,
+        };
+
+        assert!(matches!(
+            parse_boot_region(&mut image, start_unnameable),
+            Err(ExFatBootFailure::Unreadable(_))
+        ));
+        let boot = parse_boot_region(&mut image, length_unnameable).expect("a volume is read");
+        assert!(boot.observations.iter().any(|o| matches!(
+            o,
+            ExFatObservation::VolumeShorterThanPartition {
+                partition_bytes: u64::MAX,
+                ..
+            }
+        )));
+
+        // The backup is found by search though the length cannot be named.
+        let mut damaged = image_with_backup_at(&[0u8; 12 * 512], &valid(), 9);
+        assert!(parse_boot_region(&mut damaged, length_unnameable).is_ok());
     }
 }

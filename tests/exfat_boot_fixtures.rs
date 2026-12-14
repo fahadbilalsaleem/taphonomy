@@ -81,7 +81,7 @@ fn the_percent_in_use_differs_between_the_images_and_the_checksum_does_not() {
 fn the_checksum_of_both_regions_of_both_images_is_the_one_the_script_computed() {
     for name in ["exp9-A.vhd", "exp9-B.vhd"] {
         let mut evidence = open(name);
-        let start = EXTENT.start_lba as u64 * 512;
+        let start = EXTENT.start_lba * 512;
 
         let mut region = vec![0u8; 24 * 512];
         evidence
@@ -109,7 +109,7 @@ fn the_checksum_of_both_regions_of_both_images_is_the_one_the_script_computed() 
 #[test]
 fn the_real_backup_region_validates_as_a_backup_when_the_main_is_damaged() {
     let mut evidence = open("exp9-A.vhd");
-    let start = EXTENT.start_lba as u64 * 512;
+    let start = EXTENT.start_lba * 512;
     let mut region = vec![0u8; 12 * 512];
     evidence
         .read_exact_at(start, &mut region)

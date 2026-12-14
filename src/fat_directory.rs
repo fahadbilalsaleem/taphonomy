@@ -1011,7 +1011,7 @@ fn fat_entry_offset(
     let fat_start = (fat_index as u64)
         .checked_mul(boot.geometry.fat_size as u64)
         .and_then(|n| n.checked_add(boot.geometry.reserved_sectors as u64))
-        .and_then(|n| n.checked_add(extent.start_lba as u64))
+        .and_then(|n| n.checked_add(extent.start_lba))
         .and_then(|n| n.checked_mul(boot.geometry.bytes_per_sector as u64))
         .ok_or_else(overflow)?;
 
@@ -1084,10 +1084,13 @@ pub fn enumerate_region<R: EvidenceReader>(
     extent: VolumeExtent,
     region: RootRegion,
 ) -> Result<Directory, DirectoryError> {
-    // Two 32-bit sector numbers added and multiplied by a 16-bit sector
-    // size cannot overflow 64 bits, so no checked arithmetic is needed here.
-    let offset = (extent.start_lba as u64 + region.first_sector as u64)
-        * boot.geometry.bytes_per_sector as u64;
+    // The extent's start is 64 bits, so the sum and the product can overflow.
+    // The fixed root region has no cluster; 0 is the reserved one.
+    let offset = extent
+        .start_lba
+        .checked_add(region.first_sector as u64)
+        .and_then(|n| n.checked_mul(boot.geometry.bytes_per_sector as u64))
+        .ok_or(DirectoryError::OffsetOverflow { cluster: 0 })?;
     let mut buffer = vec![0u8; region.entries as usize * ENTRY_BYTES];
     reader.read_exact_at(offset, &mut buffer)?;
 
@@ -2039,8 +2042,8 @@ mod tests {
 
     /// Volume geometry, matching `crate::fat::tests::fat32_sector`.
     const CLUSTER_BYTES: usize = 512;
-    const START_LBA: u32 = 2048;
-    const TOTAL_SECTORS: u32 = 129_024;
+    const START_LBA: u64 = 2048;
+    const TOTAL_SECTORS: u64 = 129_024;
     const CLUSTER_COUNT: u32 = 127_006;
 
     /// Byte offset of FAT 0, FAT 1, and the first data cluster.
@@ -3022,6 +3025,60 @@ mod tests {
         assert!(matches!(
             enumerate_directory(&mut bad, &boot, region_extent(), 2),
             Err(DirectoryError::BadCluster { .. })
+        ));
+    }
+
+    /// A volume starting 2^32 sectors past `extent()`: every offset is
+    /// 2 TiB further on, and no more.
+    fn extent_two_tebibytes_on() -> VolumeExtent {
+        VolumeExtent {
+            start_lba: START_LBA + (1 << 32),
+            sector_count: TOTAL_SECTORS,
+        }
+    }
+
+    #[test]
+    fn a_volume_past_two_tebibytes_is_addressed_two_tebibytes_further_on() {
+        const TWO_TEBIBYTES: u64 = 1 << 41;
+        let boot = boot(0);
+
+        assert_eq!(
+            cluster_offset(&boot, extent_two_tebibytes_on(), 2).expect("fits"),
+            CLUSTER2_BASE + TWO_TEBIBYTES
+        );
+        assert_eq!(
+            fat_entry_offset(&boot, extent_two_tebibytes_on(), 0, FatWidth::of(&boot), 2)
+                .expect("fits"),
+            FAT0_BASE + 2 * 4 + TWO_TEBIBYTES
+        );
+    }
+
+    /// The extent's fields are public: one that no offset can name is
+    /// refused at each site that turns it into one, never wrapped.
+    #[test]
+    fn an_extent_no_offset_can_name_is_refused_at_every_offset_site() {
+        let boot = boot(0);
+        let huge = VolumeExtent {
+            start_lba: u64::MAX,
+            sector_count: 1,
+        };
+        let region = RootRegion {
+            first_sector: 1,
+            sectors: 1,
+            entries: 16,
+        };
+
+        assert!(matches!(
+            cluster_offset(&boot, huge, 2),
+            Err(DirectoryError::OffsetOverflow { .. })
+        ));
+        assert!(matches!(
+            fat_entry_offset(&boot, huge, 0, FatWidth::of(&boot), 2),
+            Err(DirectoryError::OffsetOverflow { .. })
+        ));
+        assert!(matches!(
+            enumerate_region(&mut MemoryImage::new(IMAGE_BYTES), &boot, huge, region),
+            Err(DirectoryError::OffsetOverflow { cluster: 0 })
         ));
     }
 }

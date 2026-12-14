@@ -167,17 +167,21 @@ pub(crate) mod tests {
 
     impl EvidenceReader for MemoryImage {
         fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
-            let end = offset + buf.len() as u64;
-            if end > self.len {
+            // An offset that wraps is past the end, as the real reader's seek
+            // past `i64::MAX` fails.
+            let Some(end) = offset
+                .checked_add(buf.len() as u64)
+                .filter(|&end| end <= self.len)
+            else {
                 return Err(Error::from_io(
                     std::path::Path::new("<memory>"),
                     std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
                 ));
-            }
+            };
 
             buf.fill(0);
             for (start, bytes) in &self.regions {
-                let region_end = start + bytes.len() as u64;
+                let region_end = start.saturating_add(bytes.len() as u64);
                 let lo = (*start).max(offset);
                 let hi = region_end.min(end);
                 if lo < hi {

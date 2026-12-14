@@ -88,7 +88,7 @@ pub enum FatBootError {
     /// The volume declares more sectors than its extent contains.
     VolumeExceedsExtent {
         declared_sectors: u32,
-        extent_sectors: u32,
+        extent_sectors: u64,
     },
     /// The root directory cluster is outside the data region.
     InvalidRootCluster { cluster: u32, cluster_count: u32 },
@@ -154,7 +154,7 @@ pub enum FatObservation {
     /// was copied from a different layout. A declared zero is exempt: it
     /// means the field was never recorded, which is what mkfs.vfat writes
     /// for a volume formatted at an offset.
-    HiddenSectorsDisagree { declared: u32, actual: u32 },
+    HiddenSectorsDisagree { declared: u32, actual: u64 },
     /// The volume occupies less than its extent provides.
     ///
     /// Normal after a partition is enlarged or a smaller volume is written
@@ -162,7 +162,7 @@ pub enum FatObservation {
     /// filesystem.
     VolumeSmallerThanExtent {
         declared_sectors: u32,
-        extent_sectors: u32,
+        extent_sectors: u64,
     },
     /// Only one FAT is maintained; the others are stale.
     ///
@@ -296,7 +296,9 @@ impl FatBootSector {
     /// First sector of the data region, relative to the evidence rather than
     /// to the volume.
     pub const fn first_data_sector_absolute(&self, extent: VolumeExtent) -> u64 {
-        extent.start_lba as u64 + self.geometry.first_data_sector() as u64
+        extent
+            .start_lba
+            .saturating_add(self.geometry.first_data_sector() as u64)
     }
 }
 
@@ -423,7 +425,7 @@ pub fn parse_boot_sector(
     };
 
     // The check identify structurally cannot make.
-    if geometry.total_sectors > extent.sector_count {
+    if u64::from(geometry.total_sectors) > extent.sector_count {
         return Err(FatBootError::VolumeExceedsExtent {
             declared_sectors: geometry.total_sectors,
             extent_sectors: extent.sector_count,
@@ -469,7 +471,7 @@ pub fn parse_boot_sector(
 
     let mut observations = Vec::new();
 
-    if geometry.total_sectors < extent.sector_count {
+    if u64::from(geometry.total_sectors) < extent.sector_count {
         observations.push(FatObservation::VolumeSmallerThanExtent {
             declared_sectors: geometry.total_sectors,
             extent_sectors: extent.sector_count,
@@ -483,7 +485,7 @@ pub fn parse_boot_sector(
     // not match is a genuine finding: the volume records a start it does
     // not have.
     let hidden_sectors = le_u32(sector, OFF_HIDDEN_SECTORS);
-    if hidden_sectors != 0 && hidden_sectors != extent.start_lba {
+    if hidden_sectors != 0 && u64::from(hidden_sectors) != extent.start_lba {
         observations.push(FatObservation::HiddenSectorsDisagree {
             declared: hidden_sectors,
             actual: extent.start_lba,
@@ -690,6 +692,47 @@ mod tests {
                     declared: 9999,
                     actual: 2048,
                 })
+        );
+    }
+
+    /// A volume past 2 TiB cannot record its start in the 32-bit field, so a
+    /// non-zero value there disagrees with it, and an extent longer than
+    /// 2^32 sectors is observed as such, with its whole length.
+    #[test]
+    fn a_volume_past_two_tebibytes_is_observed_against_its_whole_extent() {
+        let mut s = fat32_boot_sector();
+        s[OFF_HIDDEN_SECTORS..OFF_HIDDEN_SECTORS + 4].copy_from_slice(&2048u32.to_le_bytes());
+        let extent = VolumeExtent {
+            start_lba: (1 << 32) + 2048,
+            sector_count: (1 << 32) + 129_024,
+        };
+
+        // An extent of 2^32 + 100 sectors holds the 129,024 the volume
+        // declares, though its low 32 bits do not.
+        let holds = VolumeExtent {
+            start_lba: 2048,
+            sector_count: (1 << 32) + 100,
+        };
+        parse_boot_sector(&s, holds).expect("the extent holds the volume");
+
+        let boot = parse_boot_sector(&s, extent).expect("a short volume is valid");
+        assert!(
+            boot.observations
+                .contains(&FatObservation::HiddenSectorsDisagree {
+                    declared: 2048,
+                    actual: (1 << 32) + 2048,
+                })
+        );
+        assert!(
+            boot.observations
+                .contains(&FatObservation::VolumeSmallerThanExtent {
+                    declared_sectors: 129_024,
+                    extent_sectors: (1 << 32) + 129_024,
+                })
+        );
+        assert_eq!(
+            boot.first_data_sector_absolute(extent),
+            (1 << 32) + 2048 + u64::from(boot.geometry.first_data_sector())
         );
     }
 

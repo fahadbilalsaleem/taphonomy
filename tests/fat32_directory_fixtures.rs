@@ -65,8 +65,8 @@ fn open_volume(name: &str) -> (EvidenceFile, FatBootSector, VolumeExtent) {
     let p = *partitions.first().expect("at least one partition");
 
     let extent = VolumeExtent {
-        start_lba: p.start_lba,
-        sector_count: p.sector_count,
+        start_lba: u64::from(p.start_lba),
+        sector_count: u64::from(p.sector_count),
     };
 
     let mut vbr = [0u8; VBR_SIZE];
