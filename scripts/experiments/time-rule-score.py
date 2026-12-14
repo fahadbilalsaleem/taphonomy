@@ -16,9 +16,12 @@ Truth, per image:
   --tags IMAGE TABLE  every 512-byte block of a file reads
                       "TAG <path> <block>" (exfat-writer-cards.sh).
   --exp9 IMAGE TABLE  EXP-0009's generator content (exp-0011-score-exp9.py).
-  --log IMAGE TABLE   the write log beside the image (IMAGE minus .img plus
-                      .log): of the sets sharing a cluster, the one written
-                      last holds it.
+  --log IMAGE TABLE   the made-s4 truth (exp-0011-claims-images.sh): as --tags,
+                      but every block reads "TAG <path> <block> " with the
+                      path relative (no leading /) and padded with dots.
+                      The write log is not read: a file written later whose
+                      entry set was overwritten has no row in the scan, so
+                      no log-order rule can see that it holds the clusters.
 TABLE is exp-0011-scan.py's output (--deleted-dirs; --bare for a volume with
 no partition table). Several IMAGE TABLE pairs may be given, in any mix of
 modes; each image is read, scored and released before the next.
@@ -54,42 +57,23 @@ def exp9_truth(ns):
     return lambda r: {'own': 'right', 'other': 'wrong', 'zeros': 'wrong'}.get(ns['truth'](r), 'unjudged')
 
 
-def log_truth(ns, img):
-    """Of the sets sharing a cluster, the one the write log says was written last holds it."""
-    log = os.path.splitext(img)[0] + '.log'
-    if not os.path.exists(log):
-        sys.exit(f'--log: no write log {log} beside {img}')
-    order = {}
-    for i, line in enumerate(open(log)):
-        p = line.rstrip('\n').split('\t')
-        if p[0] == 'WROTE':
-            order[p[1].lstrip('/')] = i
-    # The scanner marks a deleted directory's path '[deleted]'; the log does not.
-    path = lambda r: (('' if r['path'] == '/' else r['path']).replace('[deleted]', '') + '/' + r['name']).lstrip('/')
-
-    def f(r):
-        if path(r) not in order:
-            return 'unjudged'
-        if r['allocated_clusters']:
-            return 'wrong'
-        rivals = [o for o in ns['dels'] if o is not r and not r['cs'].isdisjoint(o['cs'])]
-        if any(path(o) not in order for o in rivals):
-            return 'unjudged'  # an unlogged rival has no known write order
-        return 'wrong' if any(order[path(o)] > order[path(r)] for o in rivals) else 'right'
-    return f
-
-
 def nist_truth(ns):
     own = ('own', 'own~', 'format-own')
     return lambda r: 'right' if (t := ns['truth'](r)) in own else (
         'unjudged' if t in ('untagged', 'nodata') else 'wrong')
 
 
-def tag_truth(ns):
+def tag_truth(ns, rel=False, pad=b' '):
+    """Right only if every block up to the valid length reads "TAG <path> <block> ", in order, padded with `pad`.
+
+    `rel`: the tag's path has no leading '/' (the made-s4 writer's form).
+    """
     img, spc = ns['img'], ns['spc']
 
     def f(r):
         path = ('' if r['path'] == '/' else r['path']).replace('[deleted]', '') + '/' + r['name']
+        if rel:
+            path = path.lstrip('/')
         vdl = int(r['vdl'])
         if not r['cl'] or vdl == 0 or int(r['attrs'], 16) & 0x10:
             return 'unjudged'
@@ -97,8 +81,8 @@ def tag_truth(ns):
             if j // spc >= len(r['cl']):
                 return 'wrong'
             o = ns['part'] + (ns['heap_off'] + (r['cl'][j // spc] - 2) * spc + j % spc) * 512
-            tag = f'TAG {path} {j}'.encode()
-            n = min(512, vdl - j * 512, len(tag))
+            tag = f'TAG {path} {j} '.encode().ljust(512, pad)
+            n = min(512, vdl - j * 512)
             if img[o:o + n] != tag[:n]:
                 return 'wrong'
         return 'right'
@@ -144,7 +128,7 @@ def main(argv):
     for mode, img, table in (argv[i:i + 3] for i in range(0, len(argv), 3)):
         ns = load(img, table, *((EXP9, "for rule in ('adr-0019'") if mode == '--exp9' else ()))
         truth = {'--nist': nist_truth, '--tags': tag_truth, '--exp9': exp9_truth,
-                 '--log': lambda ns: log_truth(ns, img)}[mode](ns)
+                 '--log': lambda ns: tag_truth(ns, rel=True, pad=b'.')}[mode](ns)
         part = {r: Counter() for r in RULES}
         for s in ns['dels']:
             t = truth(s)
