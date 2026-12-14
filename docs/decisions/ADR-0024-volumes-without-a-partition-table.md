@@ -176,3 +176,15 @@ partition number 0 or the coverage of Decision D fails at least one.
   larger than its extent, a reported gap.
 * Hybrid layouts that carry both a boot record and a table on purpose;
   none was measured.
+
+---
+
+## Appendix A: images past 2 TiB (2026-12-14)
+
+Since `6145918` (2026-12-14) a volume that is the whole image is given
+the image's whole length as its extent, past 2 TiB too, and is no longer
+refused as larger than its extent for that reason alone. The test this
+record names, `a_whole_image_past_two_tebibytes_is_given_the_extent_of_its_first_two`,
+is now `a_whole_image_past_two_tebibytes_is_given_the_extent_of_all_of_it`,
+with `a_bare_volume_in_an_image_past_two_tebibytes_has_the_whole_image_as_its_extent`
+beside it. The measurements are in `ADR-0025` Appendix B.

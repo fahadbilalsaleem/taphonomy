@@ -267,3 +267,38 @@ filesystem, stays at 3. The other 82 are identical.
 
 **Not measured:** a GPT disk with 4096-byte logical blocks other than
 the one test makes; a real device.
+
+---
+
+## Appendix B: the 2 TiB limit lifted (2026-12-14)
+
+Section 3 left out a used entry whose start or length does not fit 32
+bits of sectors, "to be lifted when the volume extent widens". It was
+lifted on 2026-12-14 by `6145918`, under the decision-making the author
+delegated on 2026-11-13 and restated on 2026-12-08: a volume's extent now
+counts sectors in 64 bits, and such an entry is analysed like any other.
+The anomaly that reported it can no longer occur and was removed, with
+the author's approval of 2026-12-14. Every byte offset derived from an
+extent is checked: where the code has an error for it, that error is
+returned; where it has none, the offset saturates, so the read that
+follows fails rather than wraps (`EvidenceFile` seeks first, and a seek
+past the end fails).
+
+Held by unit tests, since no 2 TiB image is used:
+`a_gpt_partition_past_two_tebibytes_is_analysed`,
+`a_gpt_partition_longer_than_two_tebibytes_is_analysed` and
+`an_extent_no_offset_can_name_is_a_partition_unread` in
+`src/analysis.rs`; `a_volume_past_two_tebibytes_is_addressed_two_tebibytes_further_on`
+in `src/exfat_directory.rs` and `src/fat_directory.rs`; and
+`an_extent_no_offset_can_name_is_read_nowhere` and
+`an_extent_no_offset_can_name_is_refused_at_every_offset_site`.
+`scripts/experiments/report-diff.sh` over the 106 images of the
+comparison set and over the sixteen cards of `ADR-0030`, against the
+build of `ff80f23`: no image differs. `scripts/identity-proof.sh` over
+the 40 images of `fixtures/partition`: the same table.
+
+The same change lifts `ADR-0024`'s limit for an image past 2 TiB (its
+section on what is not decided, and the test it names,
+`a_whole_image_past_two_tebibytes_is_given_the_extent_of_its_first_two`,
+now `a_whole_image_past_two_tebibytes_is_given_the_extent_of_all_of_it`);
+`ADR-0024` Appendix A records it.
