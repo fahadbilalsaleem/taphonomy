@@ -32,9 +32,11 @@ Rules, each a set of flags in VARIANTS:
        ADR-0019 section 4's "only if all of these hold" read literally.
 Usage: exp-0011-score-nist.py IMAGE TABLE
 """
-import re, struct, sys
+import mmap, re, struct, sys
 
-img = open(sys.argv[1], 'rb').read()
+# A read-only map, not a read: the image is paged in on demand (see exp-0011-scan.py).
+with open(sys.argv[1], 'rb') as f:
+    img = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
 lines = open(sys.argv[2]).read().splitlines()
 meta = [l for l in lines if l.startswith('#')]
 rows = [l.split('\t') for l in lines if not l.startswith('#')]

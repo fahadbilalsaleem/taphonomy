@@ -10,9 +10,12 @@ Usage: exp-0011-scan.py IMAGE [--deleted-dirs] [--bare] > table.tsv
   --deleted-dirs also reads a deleted directory whose clusters are all free
   in the bitmap and were not read before, and marks the sets found in it.
 """
-import struct, sys
+import mmap, struct, sys
 
-img = open(sys.argv[1], 'rb').read()
+# A read-only map, not a read: the kernel pages the image in and out, so a
+# whole image never sits in this process's memory.
+with open(sys.argv[1], 'rb') as f:
+    img = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
 if '--bare' in sys.argv:
     # A volume with no partition table: the boot sector is at sector 0.
     part_lba = 0

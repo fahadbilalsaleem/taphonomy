@@ -12,7 +12,7 @@ Rules:
             fields, and the two shapes of Decision F refused.
 Usage: exp-0011-score-exp9.py IMAGE TABLE
 """
-import hashlib, re, struct, sys
+import hashlib, mmap, re, struct, sys
 from datetime import datetime, timedelta
 
 BLOCK = 512
@@ -29,7 +29,8 @@ for n, s, d in [("KEEP.txt", 5000, "799230d4"), ("CONTIG.bin", 262144, "afbc355c
                 ("SMALL.txt", 1000, "ac61dcd7"), ("FRAG.bin", 245760, "446a6a9c")]:
     assert hashlib.sha256(content(n, s)).hexdigest().startswith(d), n
 
-img = open(sys.argv[1], 'rb').read()
+with open(sys.argv[1], 'rb') as f:
+    img = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
 rows = [l.rstrip('\n').split('\t') for l in open(sys.argv[2]) if not l.startswith('#')]
 hdr, rows = rows[0], rows[1:]
 R = [dict(zip(hdr, r)) for r in rows]
