@@ -4,14 +4,19 @@
 Written independently of the EXP-0009 scripts and of Taphonomy. Reports every set,
 live or deleted, with its timestamps, UTC offsets and allocation, the
 allocation bitmap's chain, and the bitmap state of each set's clusters.
-Usage: exp-0011-scan.py IMAGE [--deleted-dirs] > table.tsv
+Usage: exp-0011-scan.py IMAGE [--deleted-dirs] [--bare] > table.tsv
+  --bare reads the volume at sector 0 (no MBR or GPT), as a card formatted
+  without a partition table.
   --deleted-dirs also reads a deleted directory whose clusters are all free
   in the bitmap and were not read before, and marks the sets found in it.
 """
 import struct, sys
 
 img = open(sys.argv[1], 'rb').read()
-if img[450] == 0xEE and img[512:520] == b'EFI PART':
+if '--bare' in sys.argv:
+    # A volume with no partition table: the boot sector is at sector 0.
+    part_lba = 0
+elif img[450] == 0xEE and img[512:520] == b'EFI PART':
     # Protective MBR: the first GPT entry, at LBA 2.
     part_lba = struct.unpack_from('<Q', img, 1024 + 32)[0]
 else:
@@ -101,15 +106,18 @@ def walk_dir(first, data_len, nofat, path, is_root, in_deleted=False):
             ent = raw[i * 32:(i + 1 + cnt) * 32]
             restored = bytearray(ent)
             deleted = t == 0x05
-            sec_ok = all((ent[k * 32] & 0x7F) in (0x40, 0x41) or (ent[k * 32] & 0x60 == 0x60)
-                         for k in range(1, cnt + 1)) and len(ent) == (cnt + 1) * 32
+            # The length is tested first: a set whose secondaries lie past
+            # the directory's chain has no entries to index.
+            sec_ok = len(ent) == (cnt + 1) * 32 and all(
+                (ent[k * 32] & 0x7F) in (0x40, 0x41) or (ent[k * 32] & 0x60 == 0x60)
+                for k in range(1, cnt + 1))
             inuse_states = sorted({ent[k * 32] >> 7 for k in range(1, min(cnt + 1, len(ent) // 32))})
             if deleted:
                 for k in range(cnt + 1):
                     if k * 32 < len(restored):
                         restored[k * 32] |= 0x80
             ok = len(ent) == (cnt + 1) * 32 and struct.unpack_from('<H', ent, 2)[0] == cksum(restored)
-            st = ent[32:64]
+            st = ent[32:64].ljust(32, b'\0')  # a cut set has no stream entry; ok is False for it
             attrs = struct.unpack_from('<H', e, 4)[0]
             ct, mt, at = struct.unpack_from('<III', e, 8)
             c10, m10, cu, mu, au = e[20], e[21], e[22], e[23], e[24]
