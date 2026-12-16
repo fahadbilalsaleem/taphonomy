@@ -1338,6 +1338,8 @@ const GAP_LABEL_WIDTH: usize = 26;
 /// each line beneath states what was not analysed rather than what was
 /// there, which Appendix A.6 requires: the tool cannot know what a directory
 /// it did not read held, or what a partition it could not identify carried.
+/// One line is not a gap: exFAT claims judged as the whole heap (ADR-0031),
+/// printed among them because it explains refusals no entry shows.
 ///
 /// Printed for every run, including one whose partition table failed.
 /// Appendix A.4 measured that such a run reports its error on stderr and
@@ -1410,6 +1412,15 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
         "deleted directories unread",
         counts.exfat_deleted_directories_unread(),
     );
+    // Not a gap (ADR-0031): the claims are judged as the whole heap, so a set
+    // may be refused for a claim no entry shows; the count says so.
+    if counts.exfat_claims_cut_short() > 0 {
+        print_count(
+            out,
+            "claims judged whole-volume",
+            counts.exfat_claims_cut_short(),
+        );
+    }
 
     // Only `--recover` produces an artifact, so without it the line would
     // report a zero that the invocation already determined.

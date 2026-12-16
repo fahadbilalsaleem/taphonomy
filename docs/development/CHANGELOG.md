@@ -17,6 +17,19 @@ history.
   that entry, a chain of two clusters or more whose first entry is 0, and
   a live file are refused as before.
 
+### Fixed
+
+- A deleted exFAT file could be recovered with another file's data on a
+  card written by a writer that frees a deleted file's FAT chain, as
+  exfat-fuse does: a later file that took its freed clusters, then was
+  deleted, was read as claiming only its first cluster. A chain that stops
+  before DataLength's count on a link that is not the end mark now claims
+  the whole heap with its own times, so condition 2 refuses every set it
+  may have written over, and the summary counts such claims as `claims
+  judged whole-volume` (`ADR-0031`). On such cards most deleted files are
+  now refused. A chain that reaches the end mark early still claims what
+  it reached.
+
 ## 0.4.1 - 2026-12-10
 
 ### Added

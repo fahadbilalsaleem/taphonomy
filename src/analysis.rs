@@ -676,6 +676,13 @@ pub struct RunCounts {
     /// decided and a claim not seen, as S6-4 decided for its case.
     exfat_claimants_not_followed: usize,
 
+    /// An exFAT claimant whose chain stopped before DataLength's count on a
+    /// link that is neither a next cluster nor the end mark, judged as
+    /// claiming the whole heap (ADR-0031). Not a gap: what it
+    /// claims is accounted for, and it can refuse a set but never hide a
+    /// claim.
+    exfat_claims_cut_short: usize,
+
     /// An exFAT deleted directory not read, or read only in part, so the
     /// claims it holds are unseen. A gap (ADR-0022 Decision K, Appendix D).
     exfat_deleted_directories_unread: usize,
@@ -880,6 +887,11 @@ impl RunCounts {
     /// An exFAT claim not seen. ADR-0022 Decision D.
     pub const fn exfat_claimants_not_followed(&self) -> usize {
         self.exfat_claimants_not_followed
+    }
+
+    /// An exFAT claim cut short, judged as the whole heap. ADR-0031.
+    pub const fn exfat_claims_cut_short(&self) -> usize {
+        self.exfat_claims_cut_short
     }
 
     /// An exFAT deleted directory not read whole. ADR-0022 Decision K.

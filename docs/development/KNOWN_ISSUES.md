@@ -780,3 +780,30 @@ written last, intact on the card, was refused with the two files it had
 overwritten. The same card with a clock that moves recovers it. No tie
 is broken by any other evidence; doing so needs research and a
 benchmark first.
+
+---
+
+## A clock stepped back can recover a deleted exFAT file wrong
+
+Condition 2 orders claims by their times. When a writer's clock goes
+back between writes, a file written later carries an earlier time, and a
+set it wrote over can be ordered after it and recovered with its data.
+On the append-and-delete cards of `ADR-0031` whose clock was stepped
+back, 8 files are recovered wrong. No time rule tested removes them; a
+rule that does needs evidence beyond the times.
+
+Recorded in `ADR-0031` section 5.
+
+---
+
+## Cards from a writer that frees chains lose most exFAT recoveries
+
+A deleted chain cut on a freed link claims the whole heap (`ADR-0031`),
+so on a card written by exfat-fuse every deleted set not newer than
+every such chain is refused: on the 22 append-and-delete cards 7 files
+are recovered right where the rules before recovered 163 (and 52
+wrong). A cut orphan Stream Extension, which has no time, refuses every
+set on its volume. A chain that reaches the end mark early still claims
+only what it reached, and nothing counts it.
+
+Recorded in `ADR-0031` section 5.

@@ -461,6 +461,7 @@ fn report_deleted_sets<R: EvidenceReader>(
     counts.exfat_sets_unusable += claims.sets_unusable as usize;
     counts.exfat_not_assessed += claims.sets_unrecorded as usize;
     counts.exfat_claimants_not_followed += (claims.unrecorded + claims.orphans_unrecorded) as usize;
+    counts.exfat_claims_cut_short += claims.cut_short as usize;
     sink.record(Event::ExFatClaimsAssessed(&claims));
 
     let recorded = reader.deleted_sets_recorded();
@@ -1273,6 +1274,28 @@ mod tests {
         assert!(transcript.contains(&"deleted directories read 1".to_string()));
         assert!(transcript.contains(&"claims for 9 sets".to_string()));
         assert_eq!(counts.coverage(), Coverage::Complete);
+    }
+
+    /// A chain cut short is counted, and is not a gap (ADR-0031): the same
+    /// volume with the chain whole has the same gaps and no such count.
+    #[test]
+    fn a_claim_cut_short_is_counted_and_adds_no_gap() {
+        let build = |whole: bool| {
+            let mut extra = deleted(file("owner", 30, 1024));
+            extra.extend(deleted(file("other", 40, 512)));
+            let mut vol = with_root(&extra);
+            vol.chain(&[40]);
+            if whole {
+                vol.chain(&[30, 31]);
+            }
+            analyse(&mut vol, Limits::DEFAULT).0
+        };
+        let (cut, whole) = (build(false), build(true));
+        assert_eq!(
+            (cut.exfat_claims_cut_short(), whole.exfat_claims_cut_short()),
+            (1, 0)
+        );
+        assert_eq!(cut.gaps(), whole.gaps());
     }
 
     /// Room for one claimed run: the second set's claim is unseen, so it is

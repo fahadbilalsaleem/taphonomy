@@ -638,6 +638,12 @@ pub struct ClaimsAssessed {
     /// A contiguous run takes none.
     pub links: u64,
 
+    /// Claimants, deleted sets or orphans, whose chain stopped before
+    /// DataLength's count on a link that is neither a next cluster nor the
+    /// end mark. Each claims the whole heap (ADR-0031), so it is a rival of
+    /// every set and not a gap: nothing it claims is unseen.
+    pub cut_short: u64,
+
     /// Deleted sets the walk found not usable: they claim nothing, so what
     /// they held is unseen (ADR-0022 Decision B).
     pub sets_unusable: u64,
@@ -2365,8 +2371,11 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
     /// A usable deleted set claims the clusters of its allocation: a run
     /// where `NoFatChain` is set, otherwise the chain from its first
     /// cluster, followed until it has as many clusters as `DataLength`
-    /// needs or the FAT does not go on, so a chain that condition 4 refuses
-    /// still claims what it reached. An orphan Stream Extension claims the
+    /// needs. A chain that reaches the end mark before then claims what it
+    /// reached; one that stops on any other link (a writer that frees the
+    /// chain on delete leaves 0) claims the whole heap, an unknown set of
+    /// clusters, and is counted in [`ClaimsAssessed::cut_short`]
+    /// (ADR-0031). An orphan Stream Extension claims the
     /// same way where its first cluster is in the heap and its `DataLength`
     /// is above 0, a run cut at the heap's end; it has no time. A set inside
     /// a deleted directory is a deleted set (ADR-0029) and claims as one.
@@ -2390,6 +2399,7 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
         let mut claimants: Vec<Claimant> = Vec::with_capacity(total);
         let mut runs: Vec<ClaimRun> = Vec::new();
         let mut links = 0u64;
+        let mut cut_short = 0u64;
 
         for index in 0..total {
             let (first, data_length, no_fat_chain, claimant) =
@@ -2429,6 +2439,7 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
                 owner,
                 &mut runs,
                 &mut links,
+                &mut cut_short,
                 link_limit,
             )?;
             if !complete {
@@ -2449,6 +2460,7 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             unrecorded: (total - claimants.len()) as u64,
             runs: runs.len() as u64,
             links,
+            cut_short,
             sets_unusable: self.deleted_unusable,
             sets_unrecorded: self.deleted_unrecorded,
             orphans_unrecorded: self.orphans_unrecorded,
@@ -2466,6 +2478,7 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
         owner: u32,
         runs: &mut Vec<ClaimRun>,
         links: &mut u64,
+        cut_short: &mut u64,
         link_limit: u64,
     ) -> Result<bool, Error> {
         let last = self.boot.cluster_count as u64 + 1;
@@ -2496,6 +2509,8 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
         // run on it again, which reaches the bound sooner, never later. The
         // repeat counts once in the claim (exfat_claims merges a claimant's
         // runs).
+        let start = runs.len();
+        let mut cut = false;
         let mut cluster = first;
         for taken in 1..=needed {
             let follows_on = runs.last().is_some_and(|run| {
@@ -2522,9 +2537,31 @@ impl<'a, R: EvidenceReader> ExFatReader<'a, R> {
             }
             match self.fat_link(cluster)? {
                 Some(Link::Next(next)) => cluster = next,
-                // The chain does not go on: what it reached is the claim.
-                _ => break,
+                // The chain ends before DataLength's count: what it reached
+                // is the claim (NIST's dfr-13 holds eight such chains, each
+                // right by its tags; refusing them as cut lost 55 files).
+                Some(Link::End) => break,
+                // The chain stops on a link that is not a next cluster: where
+                // the rest lay is not known (a writer that frees the chain
+                // on delete leaves 0 in every entry).
+                _ => {
+                    cut = true;
+                    break;
+                }
             }
+        }
+        if cut {
+            // The claimant may have taken any cluster, so it claims the whole
+            // heap and is a rival of every set, ordered by the time rule as
+            // any rival is (ADR-0031). The run replaces the clusters reached,
+            // which it holds. `start < limit`: the first step pushed a run.
+            runs.truncate(start);
+            runs.push(ClaimRun {
+                first: 2,
+                clusters: self.boot.cluster_count,
+                owner,
+            });
+            *cut_short += 1;
         }
         Ok(true)
     }
@@ -6860,8 +6897,8 @@ pub(crate) mod tests {
     }
 
     /// `later` needs three clusters, but its chain ends at 11: condition 4
-    /// will refuse it, and it still claims 10 and 11, so `earlier`, at 11,
-    /// is refused under condition 2.
+    /// will refuse it, and it still claims what it reached (10 and 11), so
+    /// `earlier`, at 11, is refused under condition 2.
     #[test]
     fn a_chain_that_ends_early_still_claims_what_it_reached() {
         let mut vol = Vol::new();
@@ -6884,10 +6921,40 @@ pub(crate) mod tests {
         );
     }
 
-    /// A link the FAT marks bad, out of the heap, or 0 stops the claim at
-    /// the cluster it leaves: `earlier`, at 11, is not reached.
+    /// The end-of-chain mark before DataLength's count is not a cut: the
+    /// chain claims exactly the clusters it reached, so `earlier`, at 11, which
+    /// it did not reach, holds, and no claim is counted as cut. (NIST's dfr-13
+    /// holds eight such chains.) The end mark is deliberately not among the
+    /// kinds of the next test.
     #[test]
-    fn a_chain_claims_no_further_than_its_last_link_in_the_heap() {
+    fn a_chain_that_reaches_the_end_mark_early_claims_only_what_it_reached() {
+        let mut vol = Vol::new();
+        vol.chain(&[2]);
+        vol.chain(&[10]);
+        vol.chain(&[11]);
+        vol.put(
+            2,
+            0,
+            &deleted(at_times(file("later", 10, 1024), 8, 8, 0x90)),
+        );
+        vol.put(
+            2,
+            3,
+            &deleted(at_times(file("earlier", 11, 512), 0, 0, 0x90)),
+        );
+
+        let assessed = assess(&mut vol, Limits::DEFAULT);
+        assert_eq!(assessed.verdicts, vec![Some(Holds), Some(Holds)]);
+        assert_eq!(assessed.cut_short, 0);
+        assert_eq!((assessed.runs, assessed.links), (2, 1));
+    }
+
+    /// A link the FAT marks bad, out of the heap, or 0 means the rest of the
+    /// chain is not known: `later` claims the whole heap, so `earlier`, at 11,
+    /// is refused, whether or not 11 is where the chain went (ADR-0031). The
+    /// end-of-chain mark is not a kind here: it keeps what was reached.
+    #[test]
+    fn a_chain_cut_short_claims_the_whole_heap_whatever_cut_it() {
         for link in [FAT_BAD_CLUSTER, 0, 1, CLUSTER_COUNT + 2] {
             let mut vol = Vol::new();
             vol.chain(&[2]);
@@ -6907,11 +6974,95 @@ pub(crate) mod tests {
             let assessed = assess(&mut vol, Limits::DEFAULT);
             assert_eq!(
                 assessed.verdicts,
-                vec![Some(Holds), Some(Holds)],
+                vec![Some(Holds), Some(Later)],
                 "{link:#x}"
             );
             assert_eq!(assessed.links, 1, "{link:#x}");
+            assert_eq!(assessed.cut_short, 1, "{link:#x}");
+            assert_eq!(assessed.runs, 2, "{link:#x}");
         }
+    }
+
+    /// An allocation the FAT cannot follow, `later` (cut) and `run` (contiguous, at 11).
+    fn cut_owner_and_a_run(cut: (u32, u32), run: (u32, u32)) -> Vol {
+        let mut vol = Vol::new();
+        vol.chain(&[2]);
+        vol.fat(4, 0);
+        let owner = file("owner", 4, 1536);
+        vol.put(2, 0, &deleted(at_times(owner, cut.0, cut.1, 0x90)));
+        let run_set = file_set(&utf16("run"), 0x20, 11, 512, 512, true);
+        vol.put(2, 3, &deleted(at_times(run_set, run.0, run.1, 0x90)));
+        vol
+    }
+
+    /// The defect: a later file whose chain was freed took the run's freed
+    /// clusters. Its chain reaches only its first cluster, which is not the run's.
+    #[test]
+    fn a_contiguous_set_is_refused_by_a_newer_owner_whose_chain_was_freed() {
+        let mut vol = cut_owner_and_a_run((8, 8), (0, 0));
+        let assessed = assess(&mut vol, Limits::DEFAULT);
+        assert_eq!(assessed.verdicts, vec![Some(Holds), Some(Later)]);
+        assert_eq!(assessed.cut_short, 1);
+    }
+
+    /// The same chain, older than the run: it cannot have written over it.
+    #[test]
+    fn a_contiguous_set_newer_than_an_owner_whose_chain_was_freed_is_kept() {
+        let mut vol = cut_owner_and_a_run((0, 0), (8, 8));
+        let assessed = assess(&mut vol, Limits::DEFAULT);
+        assert_eq!(assessed.verdicts, vec![Some(Later), Some(Holds)]);
+        assert_eq!(assessed.cut_short, 1);
+    }
+
+    /// A chain that reaches its count is claimed as before, one run, no cut.
+    #[test]
+    fn a_complete_chain_is_not_a_cut_claim() {
+        let mut vol = cut_owner_and_a_run((8, 8), (0, 0));
+        vol.chain(&[4, 5, 6]);
+        let assessed = assess(&mut vol, Limits::DEFAULT);
+        assert_eq!(assessed.verdicts, vec![Some(Holds), Some(Holds)]);
+        assert_eq!((assessed.cut_short, assessed.runs), (0, 2));
+    }
+
+    /// ADR-0030: one cluster needs no link, so its entry 0 cuts nothing.
+    #[test]
+    fn a_one_cluster_chain_with_a_freed_entry_is_not_a_cut_claim() {
+        let mut vol = cut_owner_and_a_run((8, 8), (0, 0));
+        vol.put(2, 0, &deleted(at_times(file("owner", 4, 512), 8, 8, 0x90)));
+        let assessed = assess(&mut vol, Limits::DEFAULT);
+        assert_eq!(assessed.verdicts, vec![Some(Holds), Some(Holds)]);
+        assert_eq!((assessed.cut_short, assessed.runs), (0, 2));
+    }
+
+    /// An orphan has no time, so what it may have taken cannot be ordered.
+    #[test]
+    fn a_cut_orphan_makes_every_set_unordered() {
+        let mut vol = Vol::new();
+        vol.chain(&[2]);
+        vol.fat(4, 0);
+        let run_set = file_set(&utf16("run"), 0x20, 11, 512, 512, true);
+        vol.put(2, 0, &deleted(at_times(run_set, 0, 0, 0x90)));
+        vol.put(2, 3, &[orphan_stream(false, 4, 1536)]);
+        let assessed = assess(&mut vol, Limits::DEFAULT);
+        assert_eq!(assessed.verdicts, vec![Some(Unordered)]);
+        assert_eq!(assessed.cut_short, 1);
+    }
+
+    /// The claims table's bound holds for a cut claim as for any: the first
+    /// claimant is kept as one run, the second is dropped and counted.
+    #[test]
+    fn a_cut_claim_takes_one_run_of_the_claims_bound() {
+        let limits = Limits {
+            claimed_runs: 1,
+            ..Limits::DEFAULT
+        };
+        let mut vol = cut_owner_and_a_run((8, 8), (0, 0));
+        let assessed = assess(&mut vol, limits);
+        assert_eq!(assessed.verdicts, vec![Some(Holds), None]);
+        assert_eq!(
+            (assessed.cut_short, assessed.runs, assessed.unrecorded),
+            (1, 1, 1)
+        );
     }
 
     #[test]
