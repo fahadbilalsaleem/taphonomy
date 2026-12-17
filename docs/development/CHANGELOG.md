@@ -7,6 +7,10 @@ history.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.4.2 - 2026-12-18
+
 ### Changed
 
 - A deleted exFAT set, or a deleted directory read under `ADR-0022`
@@ -16,6 +20,14 @@ history.
   one; every other condition is unchanged (`ADR-0030`). Any other value in
   that entry, a chain of two clusters or more whose first entry is 0, and
   a live file are refused as before.
+
+- A GPT partition, or a whole image with no partition table, that
+  reaches past 2 TiB is analysed: a volume's sectors are counted in 64
+  bits, and every byte offset derived from them is checked
+  (`ADR-0025` Appendix B, `ADR-0024` Appendix A). A GPT entry past
+  2 TiB is no longer reported as a partition declared and not analysed,
+  and a volume alone in an image past 2 TiB is no longer refused as
+  larger than its extent for that reason alone.
 
 ### Fixed
 
