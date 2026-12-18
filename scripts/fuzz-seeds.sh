@@ -25,7 +25,10 @@
 # of non-zero bytes), so the seed holds the boot sector and the first
 # NTFS_MFT_SECTORS sectors of the $MFT, with the volume's length. A volume whose
 # $MFT starts past the 262,144 sectors a fuzz image may hold, or whose sectors
-# per cluster are encoded, is left out by name, with the reason.
+# per cluster are encoded, or whose bytes per sector are not 512, 1024, 2048 or
+# 4096, is left out by name, with the reason. The seed holds the first run of
+# a fragmented $MFT only, and a seed whose $MFT piece does not start with FILE
+# fails the script.
 #
 # Every seed must be at most 131,072 bytes; a larger one is named and the
 # script exits non-zero, as it does on any other failure.
@@ -86,7 +89,7 @@ le() { # BYTES VALUE: VALUE as BYTES little-endian bytes on stdout
 }
 
 ntfs_seed() { # IMAGE: OUT/NAME.ntfs.seed in the sparse-image input format
-    local img=$1 name base oem spc mft total first sectors size
+    local img=$1 name base oem bps spc mft total first sectors size
     name=$(basename "$img")
     # The volume is the whole image, or the first MBR entry's partition.
     base=0
@@ -97,17 +100,23 @@ ntfs_seed() { # IMAGE: OUT/NAME.ntfs.seed in the sparse-image input format
     if [ "$(dd if="$img" bs=512 skip="$base" count=1 status=none | od -An -tx1 -j3 -N8 | tr -d ' \n')" != $oem ]; then
         echo "SKIP $name: no NTFS boot sector at sector 0 or in the first partition" >&2; return 0
     fi
+    bps=$(dd if="$img" bs=512 skip="$base" count=1 status=none | od -An -tu2 -j11 -N2 | tr -d ' ')
     spc=$(dd if="$img" bs=512 skip="$base" count=1 status=none | od -An -tu1 -j13 -N1 | tr -d ' ')
     mft=$(dd if="$img" bs=512 skip="$base" count=1 status=none | od -An -tu8 -j48 -N8 | tr -d ' ')
     total=$(dd if="$img" bs=512 skip="$base" count=1 status=none | od -An -tu8 -j40 -N8 | tr -d ' ')
+    case $bps in
+        512 | 1024 | 2048 | 4096) ;;
+        *) echo "SKIP $name: bytes per sector $bps is not 512, 1024, 2048 or 4096" >&2; return 0 ;;
+    esac
     if [ "$spc" -gt 128 ] || [ "$spc" -lt 1 ]; then
         echo "SKIP $name: sectors per cluster byte $spc is the encoded form" >&2; return 0
     fi
-    first=$((base + mft * spc))
+    # The boot sector counts in volume sectors of bps bytes; a fuzz image counts 512-byte ones.
+    first=$((base + mft * spc * bps / 512))
     if [ $((first + NTFS_MFT_SECTORS)) -gt $max_sectors ]; then
         echo "SKIP $name: \$MFT starts at sector $first, past the $max_sectors a fuzz image holds" >&2; return 0
     fi
-    sectors=$((base + total + 1))
+    sectors=$((base + (total + 1) * bps / 512))
     [ $sectors -le $max_sectors ] || sectors=$max_sectors
     {
         le 4 $sectors; printf '\x00'
@@ -119,6 +128,11 @@ ntfs_seed() { # IMAGE: OUT/NAME.ntfs.seed in the sparse-image input format
     size=$(stat -c %s "$out/$name.ntfs.seed")
     if [ "$size" -gt "$max_bytes" ]; then
         echo "FAIL seed $name.ntfs.seed is $size bytes, over $max_bytes" >&2
+        exit 1
+    fi
+    # A wrong offset must never pass silently: the $MFT piece is the last 512 * NTFS_MFT_SECTORS bytes.
+    if [ "$(tail -c $((512 * NTFS_MFT_SECTORS)) "$out/$name.ntfs.seed" | head -c 4)" != FILE ]; then
+        echo "FAIL seed $name.ntfs.seed: its \$MFT piece does not start with FILE" >&2
         exit 1
     fi
 }
