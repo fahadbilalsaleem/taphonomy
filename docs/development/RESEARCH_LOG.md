@@ -851,3 +851,55 @@ boot sectors. Finding 6 is measured on one image.
   Sleuth Kit's `fsstat` on NIST's 24 NTFS images and on volumes made with
   `mkntfs`.
 * Read the backup boot sector in a later stage, with its own checks.
+
+## 2026-12-18, NTFS: MFT record fixups in the open implementations
+
+### Objective
+
+Establish, before Taphonomy reads NTFS MFT records (`ADR-0033`), what
+the open implementations do when a record's fixup values do not match,
+since a record that fails its fixups may be torn and its content not
+evidence.
+
+### Sources
+
+* The Sleuth Kit 4.12.1, `tsk/ntfs.c` (SHA-256
+  `16486306de0cf6196e80741d24905e4d662feb54ffe3fac67238e11198595892`),
+  Common Public License 1.0 (header). Read, not copied.
+* Linux 6.18, `fs/ntfs3/fsntfs.c` (SHA-256
+  `d362749e02a5c63d66e46e4bf1d28abd9715af3d502f8692d8ed49dfbc5f224b`),
+  GPL-2.0 (`SPDX-License-Identifier` line). Read, not copied.
+* ntfs-3g 2022.10.3, `libntfs-3g/mst.c` (SHA-256
+  `730668da0bda543cf5770aea105fc635b23fdfd9f9914d821e1a5b0f85959a2b`),
+  GPL-2.0-or-later (header). Read, not copied.
+* libfsntfs 20260827, `libfsntfs/libfsntfs_fixup_values.c` (SHA-256
+  `55ea706c9d2d36bcefe1240e75f143a2bee79c5bf95440eb30babc0e4e6c7c74`),
+  LGPL-3.0-or-later (header). Read, not copied.
+
+### Findings
+
+1. **The Sleuth Kit refuses** a record whose sector ends do not hold the
+   sequence value: "Incorrect update sequence value in MFT entry"
+   (`ntfs.c` 425-439).
+2. **ntfs-3g refuses** it as an incomplete multi-sector transfer and marks
+   the record `BAAD` (`mst.c` 107-118).
+3. **ntfs3 replaces the values and flags the record** with a fixup error
+   rather than refusing it (`fsntfs.c` 195-198).
+4. **libfsntfs accepts it**: the mismatch is detected and left with a
+   `TODO handle error` (`libfsntfs_fixup_values.c` 146-162).
+
+### Implications
+
+`ADR-0033` Decision A refuses a record whose fixups do not match, as The
+Sleuth Kit and ntfs-3g do; on NIST's 24 NTFS images no valid record
+mismatches, so the refusal costs nothing there.
+
+### Confidence
+
+High for each finding as a statement of what the named file does at the
+named lines, read here; none of the four was run against a torn record.
+
+### Follow-up
+
+* Measure torn records on volumes from a device that lost power during a
+  write, which no public image here holds.

@@ -46,6 +46,7 @@ use crate::filesystem::{
 use crate::gpt::{self, ARRAY_BOUND, Entry as GptEntry, HeaderUsed, NotAnalysed as GptNotAnalysed};
 use crate::hash::Sha256Digest;
 use crate::ntfs_boot::{self, NtfsBootError, NtfsBootSector};
+use crate::ntfs_mft::{Mft, MftLimits, MftOpenError, MftSummary};
 use crate::partition::{
     Anomaly, BootRecordSign, MbrPartition, ParseError, PartitionTable, SECTOR_SIZE, SectorZero,
     classify_sector_zero, parse_mbr,
@@ -242,9 +243,16 @@ pub enum Event<'a> {
     /// An NTFS volume's boot sector was refused (`ADR-0032`).
     NtfsBootRejected(&'a NtfsBootError),
 
-    /// An NTFS volume's validated boot sector. Nothing inside the volume is
-    /// read, so the volume is counted as not analysed.
+    /// An NTFS volume's validated boot sector.
     NtfsBootSector(&'a NtfsBootSector),
+
+    /// An NTFS volume's `$MFT` was read and checked (`ADR-0033`). No file is
+    /// listed, so the volume is counted as not analysed.
+    NtfsMft(&'a MftSummary),
+
+    /// An NTFS volume's `$MFT` was refused: the structure is damaged or not
+    /// followed, which is not the same finding as an unsupported volume.
+    NtfsMftRefused(&'a MftOpenError),
 
     /// A volume's root directory could not be enumerated.
     RootDirectoryUnread(&'a DirectoryError),
@@ -588,12 +596,17 @@ pub struct RunCounts {
 
     /// A partition whose filesystem was identified and is none of FAT12,
     /// FAT16, FAT32 and exFAT, or is TexFAT, which is exFAT with two FATs,
-    /// or is NTFS, whose boot sector is read and nothing more.
+    /// or is NTFS, whose boot sector and `$MFT` are read and no file listed.
     unsupported: usize,
 
     /// A FAT12, FAT16, FAT32, exFAT or NTFS volume whose boot sector or boot
     /// regions were refused.
     boot_rejected: usize,
+
+    /// An NTFS volume whose boot sector was valid and whose `$MFT` was
+    /// refused (`ADR-0033`). Counted instead of `unsupported`: a damaged
+    /// structure and a format not analysed are different findings.
+    ntfs_mft_refused: usize,
 
     /// A FAT12, FAT16, FAT32 or exFAT volume whose root directory could not
     /// be enumerated.
@@ -785,8 +798,8 @@ impl RunCounts {
     }
 
     /// A partition whose filesystem was identified and is not analysed: TexFAT,
-    /// which is exFAT with two FATs, or NTFS, whose boot sector is read and
-    /// nothing more.
+    /// which is exFAT with two FATs, or NTFS, whose boot sector and `$MFT` are
+    /// read and no file listed.
     pub const fn unsupported(&self) -> usize {
         self.unsupported
     }
@@ -795,6 +808,11 @@ impl RunCounts {
     /// refused.
     pub const fn boot_rejected(&self) -> usize {
         self.boot_rejected
+    }
+
+    /// An NTFS volume whose `$MFT` was refused.
+    pub const fn ntfs_mft_refused(&self) -> usize {
+        self.ntfs_mft_refused
     }
 
     /// A FAT32 or exFAT volume whose root directory could not be enumerated.
@@ -1020,6 +1038,7 @@ impl RunCounts {
             + self.unidentified
             + self.unsupported
             + self.boot_rejected
+            + self.ntfs_mft_refused
             + self.root_unread
             + self.not_decided
             + self.not_assessed
@@ -1446,8 +1465,28 @@ fn report_volume<R: EvidenceReader>(
             match ntfs_boot::parse_boot_sector(vbr, extent) {
                 Ok(boot) => {
                     sink.record(Event::NtfsBootSector(&boot));
-                    // Nothing inside the volume is read: it stays a gap.
-                    counts.unsupported += 1;
+                    match Mft::open(evidence, &boot, extent, MftLimits::default()) {
+                        Ok(mft) => {
+                            sink.record(Event::NtfsMft(&mft.summary()));
+                            // No file is listed yet: the volume stays a gap.
+                            counts.unsupported += 1;
+                        }
+                        // The evidence failing says nothing about the volume.
+                        Err(MftOpenError::Unreadable(error)) => {
+                            match site.partition {
+                                Some(partition) => sink.record(Event::PartitionUnread {
+                                    partition,
+                                    error: &error,
+                                }),
+                                None => sink.record(Event::WholeImageUnread(&error)),
+                            }
+                            counts.partition_unread += 1;
+                        }
+                        Err(refused) => {
+                            sink.record(Event::NtfsMftRefused(&refused));
+                            counts.ntfs_mft_refused += 1;
+                        }
+                    }
                 }
                 Err(e) => {
                     sink.record(Event::NtfsBootRejected(&e));
@@ -2459,7 +2498,7 @@ mod tests {
         // `ADR-0017` Decision D adds, and a partition entry dropped as
         // malformed. Five are unreachable from any fixture, so this is the
         // only place they are exercised.
-        let kinds: [fn(&mut RunCounts); 15] = [
+        let kinds: [fn(&mut RunCounts); 16] = [
             |counts| counts.table_unread += 1,
             |counts| counts.table_rejected += 1,
             |counts| counts.partitions_anomalous += 1,
@@ -2468,6 +2507,7 @@ mod tests {
             |counts| counts.unidentified += 1,
             |counts| counts.unsupported += 1,
             |counts| counts.boot_rejected += 1,
+            |counts| counts.ntfs_mft_refused += 1,
             |counts| counts.root_unread += 1,
             |counts| counts.not_assessed += 1,
             |counts| counts.not_extracted += 1,
@@ -3148,6 +3188,8 @@ mod tests {
                 }
                 Event::NtfsBootSector(_) => self.0.push("ntfs boot sector".to_string()),
                 Event::NtfsBootRejected(e) => self.0.push(format!("ntfs rejected: {e}")),
+                Event::NtfsMft(_) => self.0.push("ntfs mft".to_string()),
+                Event::NtfsMftRefused(e) => self.0.push(format!("ntfs mft refused: {e}")),
                 Event::Anomalies(anomalies) => self
                     .0
                     .extend(anomalies.iter().map(|a| format!("anomaly {a}"))),
@@ -3292,11 +3334,12 @@ mod tests {
         );
     }
 
-    /// An NTFS volume's boot sector is read and the volume stays a gap: the
-    /// run is never complete, and no volume is counted as analysed.
+    /// An NTFS volume's boot sector and `$MFT` are read and the volume stays
+    /// a gap: the run is never complete, and no volume is counted as
+    /// analysed.
     #[test]
     fn an_ntfs_volume_is_reported_and_stays_a_gap() {
-        let mut image = MemoryImage::new((61 + 586_881) * 512);
+        let mut image = crate::ntfs_mft::tests::volume(4);
         image.write(61 * 512, &crate::ntfs_boot::tests::sector());
         let mut counts = RunCounts::default();
         let mut heard = Heard(Vec::new());
@@ -3315,11 +3358,63 @@ mod tests {
             &mut heard,
         );
 
-        assert_eq!(heard.0, ["identified 1", "ntfs boot sector"]);
+        assert_eq!(heard.0, ["identified 1", "ntfs boot sector", "ntfs mft"]);
         assert_eq!(counts.unsupported(), 1);
         assert_eq!(counts.boot_rejected(), 0);
+        assert_eq!(counts.ntfs_mft_refused(), 0);
         assert_eq!(counts.volumes_analysed(), 0);
         assert_eq!(counts.coverage(), Coverage::NothingAnalysed);
+    }
+
+    fn ntfs_partition(image: &mut MemoryImage) -> (RunCounts, Heard) {
+        let mut counts = RunCounts::default();
+        let mut heard = Heard(Vec::new());
+        report_partition(
+            image,
+            1,
+            VolumeExtent {
+                start_lba: 61,
+                sector_count: 586_881,
+            },
+            Some(0x07),
+            false,
+            reporting(),
+            &mut counts,
+            &mut heard,
+        );
+        (counts, heard)
+    }
+
+    /// A valid boot sector over an `$MFT` that is refused is a damaged
+    /// structure: counted as such, instead of as unsupported.
+    #[test]
+    fn an_ntfs_volume_whose_mft_is_refused_is_counted_as_refused_not_unsupported() {
+        let mut image = MemoryImage::new((61 + 586_881) * 512);
+        image.write(61 * 512, &crate::ntfs_boot::tests::sector());
+        let (counts, heard) = ntfs_partition(&mut image);
+
+        assert_eq!(heard.0.len(), 3, "{:?}", heard.0);
+        assert!(heard.0[2].starts_with("ntfs mft refused: $MFT record 0"));
+        assert_eq!(counts.ntfs_mft_refused(), 1);
+        assert_eq!(counts.unsupported(), 0);
+        assert_eq!(counts.boot_rejected(), 0);
+        assert_eq!(counts.partition_unread(), 0);
+        assert_eq!(counts.coverage(), Coverage::NothingAnalysed);
+    }
+
+    /// An `$MFT` the evidence cannot supply is the evidence failing, not a
+    /// finding about the volume.
+    #[test]
+    fn an_ntfs_volume_whose_mft_cannot_be_read_is_a_partition_unread() {
+        // The image ends after the boot sector.
+        let mut image = MemoryImage::new((61 + 1) * 512);
+        image.write(61 * 512, &crate::ntfs_boot::tests::sector());
+        let (counts, heard) = ntfs_partition(&mut image);
+
+        assert_eq!(heard.0, ["identified 1", "ntfs boot sector"]);
+        assert_eq!(counts.partition_unread(), 1);
+        assert_eq!(counts.ntfs_mft_refused(), 0);
+        assert_eq!(counts.unsupported(), 0);
     }
 
     /// A refused NTFS boot sector is counted as rejected, not as unsupported.
@@ -3357,6 +3452,8 @@ mod tests {
     fn an_ntfs_volume_with_no_partition_table_is_reported() {
         let sector = crate::ntfs_boot::tests::sector();
         let mut image = MemoryImage::new(586_881 * 512);
+        let mft = crate::ntfs_mft::tests::mft_record(crate::ntfs_mft::tests::data(1, 4));
+        image.write(4 * 4096, &mft);
         let mut counts = RunCounts::default();
         let mut heard = Heard(Vec::new());
 
@@ -3369,7 +3466,7 @@ mod tests {
             &mut heard,
         );
 
-        assert_eq!(heard.0, ["ntfs boot sector"]);
+        assert_eq!(heard.0, ["ntfs boot sector", "ntfs mft"]);
         assert_eq!(counts.unsupported(), 1);
     }
 

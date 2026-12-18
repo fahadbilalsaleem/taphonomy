@@ -36,6 +36,7 @@ use taphonomy::fat32::{FatBootSector, RootLocation};
 use taphonomy::filesystem::Identification;
 use taphonomy::gpt::{self, HeaderUsed};
 use taphonomy::ntfs_boot::NtfsBootSector;
+use taphonomy::ntfs_mft::MftSummary;
 use taphonomy::validation::{Outcome, Validation};
 
 /// One line of usage, printed on any argument error.
@@ -517,6 +518,10 @@ impl Sink for StdoutSink<'_> {
                 say!(self.out, "    BOOT SECTOR REJECTED: {error}");
             }
             Event::NtfsBootSector(boot) => print_ntfs_boot_sector(self.out, boot),
+            Event::NtfsMft(mft) => print_ntfs_mft(self.out, mft),
+            Event::NtfsMftRefused(error) => {
+                say!(self.out, "    MFT REFUSED: {error}");
+            }
             Event::RootDirectoryUnread(error) => {
                 say!(self.out, "    ROOT DIRECTORY NOT ENUMERATED: {error}");
             }
@@ -1077,9 +1082,33 @@ fn print_ntfs_boot_sector(out: &mut Report, boot: &NtfsBootSector) {
     say!(out, "    MFT record bytes     {}", boot.mft_record_bytes);
     say!(out, "    index record bytes   {}", boot.index_record_bytes);
     say!(out, "    volume id            {:#018x}", boot.volume_serial);
+}
+
+/// Prints an NTFS volume's `$MFT`, which is read and checked, and says that
+/// no file is listed (`ADR-0033`).
+fn print_ntfs_mft(out: &mut Report, mft: &MftSummary) {
     say!(
         out,
-        "    NTFS: volume not analysed, only its boot sector is read"
+        "    MFT records          {} of {} bytes",
+        mft.record_count,
+        mft.record_bytes
+    );
+    say!(
+        out,
+        "    MFT runs             {} (first at cluster {}, {} clusters)",
+        mft.run_count,
+        mft.first_lcn,
+        mft.first_run_clusters
+    );
+    say!(
+        out,
+        "    MFT data bytes       {} (valid {})",
+        mft.data_bytes,
+        mft.valid_bytes
+    );
+    say!(
+        out,
+        "    NTFS: volume not analysed, the MFT is read, no file is listed"
     );
 }
 
@@ -1389,6 +1418,7 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     print_gap(out, "filesystems not identified", counts.unidentified());
     print_gap(out, "filesystems not analysed", counts.unsupported());
     print_gap(out, "boot sectors rejected", counts.boot_rejected());
+    print_gap(out, "NTFS MFTs refused", counts.ntfs_mft_refused());
     print_gap(out, "root directories not read", counts.root_unread());
     print_gap(out, "free runs not decided", counts.not_decided());
     print_gap(

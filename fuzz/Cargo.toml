@@ -31,3 +31,10 @@ path = "fuzz_targets/exfat_reader.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ntfs_mft"
+path = "fuzz_targets/ntfs_mft.rs"
+test = false
+doc = false
+bench = false

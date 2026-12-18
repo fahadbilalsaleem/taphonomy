@@ -1,6 +1,7 @@
 # Fuzz targets
 
-Two targets, from EXP-0012 (`docs/development/EXPERIMENTS.md`). Nothing
+Three targets, the first two from EXP-0012 (`docs/development/EXPERIMENTS.md`)
+and the third from `ADR-0033`. Nothing
 here is part of the release binary; this directory has its own
 `[workspace]` and `Cargo.lock`, so the crate's `Cargo.lock` and
 `cargo test --workspace` never see it.
@@ -10,15 +11,28 @@ here is part of the release binary; this directory has its own
 - `exfat_reader`: drives the exFAT reader directly (live tree, bitmap
   check, claims) over each partition and over the whole image as one
   volume.
+- `ntfs_mft`: drives the NTFS boot sector, `$MFT` open, up to 64 records,
+  their attributes and the run list of each non-resident one, over each
+  partition and over the whole image as one volume. Its mutator also
+  rewrites the end-of-sector words of every `FILE` record
+  (`reseal_ntfs_records`), so a mutated record reaches the checks after its
+  fixups.
 
 The input format and the checksum-resealing mutator are in
-`fuzz_targets/sparse.rs`. Not covered: GPT and NTFS (the crate does not
-analyse them) and the CLI's rendering in `src/main.rs`. FAT12 and FAT16
+`fuzz_targets/sparse.rs`. Not covered: GPT (the crate does not analyse it),
+NTFS beyond `$MFT`'s records (no file is listed yet) and the CLI's rendering
+in `src/main.rs`. FAT12 and FAT16
 volumes are reached by `analyse_image` through its seeds (`ADR-0028`).
 
 ## Seeds
 
-    scripts/fuzz-seeds.sh fixtures/partition SEEDS [MADE]
+    scripts/fuzz-seeds.sh fixtures/partition SEEDS [MADE [NTFS]]
+
+`NTFS`, a directory of NTFS volumes (`*.img`, `*.dd`), adds one seed for each,
+`NAME.ntfs.seed`: the volume's boot sector (and the MBR before it) and the
+first 200 sectors of its `$MFT`, because a whole volume is over the input
+limit. A volume whose `$MFT` lies past the 262,144 sectors a fuzz image holds
+is named and left out, with the reason.
 
 One seed for each fixture except four whose seed is over the 131,072-byte
 input limit: the two `fat32-fragmented-*` (about 66 MB each),
@@ -33,7 +47,7 @@ volume only inside a partition table. `SEEDS` must not exist.
     cargo build --release --locked --manifest-path fuzz/Cargo.toml \
         --config profile.release.debug-assertions=true \
         --config profile.release.overflow-checks=true
-    for t in analyse_image exfat_reader; do
+    for t in analyse_image exfat_reader ntfs_mft; do
         fuzz/target/release/$t SEEDS/*.seed fuzz/regressions/*.seed
     done
 

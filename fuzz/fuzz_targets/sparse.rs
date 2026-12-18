@@ -120,6 +120,44 @@ pub fn reseal_boot_regions(data: &mut [u8]) {
     }
 }
 
+/// Writes each sector's last two bytes of every NTFS file record (`FILE`)
+/// found at a sector boundary of a run, where the record lies in that run
+/// and its update sequence array is where the format puts it, to the array's
+/// first word. A mutation that changes a record almost never also keeps
+/// those words equal to it, so without this nearly every mutated record is
+/// refused at the first fixup check and nothing past it is reached.
+pub fn reseal_ntfs_records(data: &mut [u8]) {
+    let sector_bytes = SECTOR as usize;
+    let mut at = 5;
+    while at + 6 <= data.len() {
+        let count = usize::from(u16::from_le_bytes([data[at + 4], data[at + 5]]));
+        let start = at + 6;
+        let end = (start + count * sector_bytes).min(data.len());
+        let mut sector = start;
+        while sector + sector_bytes <= end {
+            if &data[sector..sector + 4] == b"FILE" {
+                let array = usize::from(u16::from_le_bytes([data[sector + 4], data[sector + 5]]));
+                let words = usize::from(u16::from_le_bytes([data[sector + 6], data[sector + 7]]));
+                let sectors = words.wrapping_sub(1);
+                // Records of 512 to 4096 bytes, the array ending by byte 510.
+                if (1..=8).contains(&sectors)
+                    && sectors.is_power_of_two()
+                    && array + 2 * words <= sector_bytes - 2
+                    && sector + sectors * sector_bytes <= end
+                {
+                    let placeholder = [data[sector + array], data[sector + array + 1]];
+                    for s in 0..sectors {
+                        let word = sector + s * sector_bytes + sector_bytes - 2;
+                        data[word..word + 2].copy_from_slice(&placeholder);
+                    }
+                }
+            }
+            sector += sector_bytes;
+        }
+        at = end;
+    }
+}
+
 /// The mutator's fix-ups, unless `FUZZ_NO_FIX` is set in the environment,
 /// so one build can be measured with and without them.
 pub fn fix_up(data: &mut [u8], seed: u32) {
@@ -129,6 +167,7 @@ pub fn fix_up(data: &mut [u8], seed: u32) {
     }
     fix_checksums(data);
     reseal_boot_regions(data);
+    reseal_ntfs_records(data);
 }
 
 impl EvidenceReader for SparseImage<'_> {

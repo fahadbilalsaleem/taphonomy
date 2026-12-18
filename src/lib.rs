@@ -81,6 +81,9 @@ pub mod filesystem;
 pub mod gpt;
 pub mod hash;
 pub mod ntfs_boot;
+pub mod ntfs_mft;
+pub mod ntfs_record;
+pub mod ntfs_runs;
 pub mod partition;
 pub mod validation;
 

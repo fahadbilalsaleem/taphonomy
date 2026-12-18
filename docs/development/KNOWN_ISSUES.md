@@ -387,7 +387,12 @@ crash; absence of a crash is not evidence that none exists.
 
 What remains uncovered:
 
-* GPT and NTFS have no target, because the crate does not analyse them.
+* GPT has no target, because the crate does not analyse it. NTFS has one,
+  `ntfs_mft` (`ADR-0033`), reaching the boot sector, `$MFT`, records,
+  attributes and run lists. CI's replay (`.github/workflows/ci.yml`) does not
+  run it yet: its only seeds come from NIST's images (a volume's boot sector
+  and first `$MFT` sectors, made by `scripts/fuzz-seeds.sh`) and none is
+  committed.
   FAT12 and FAT16 are analysed now (`ADR-0028` stage 2) and no seed holds
   a FAT12 or FAT16 volume, so `analyse_image` reaches their code only by
   mutation.
@@ -571,9 +576,11 @@ closed: it reports the sector as ambiguous, analyses nothing, and
 reports `coverage none`. That case is not measured on any public image.
 
 An NTFS volume at sector 0 has its boot sector parsed and its geometry
-reported, as it does in a partition (`ADR-0032`); nothing inside it is
-read and it is counted as not analysed. A FAT12 or FAT16 volume there is
-read as one in a partition is, and its deleted files are not assessed.
+reported, and its `$MFT` read and checked, as in a partition (`ADR-0032`,
+`ADR-0033`); no file is listed and it is counted as not analysed (or, where
+its `$MFT` is refused, as an NTFS `$MFT` refused). A FAT12 or FAT16 volume
+there is read as one in a partition is, and its deleted files are not
+assessed.
 
 Where sector 0 lists no partition and carries a sign of a boot record
 that no filesystem identifies, the run fails closed in the same way
