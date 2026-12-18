@@ -570,9 +570,10 @@ a boot record and also lists one or more used entries, the run fails
 closed: it reports the sector as ambiguous, analyses nothing, and
 reports `coverage none`. That case is not measured on any public image.
 
-An NTFS volume at sector 0 is identified and not analysed, as it is in a
-partition. A FAT12 or FAT16 volume there is read as one in a partition is,
-and its deleted files are not assessed.
+An NTFS volume at sector 0 has its boot sector parsed and its geometry
+reported, as it does in a partition (`ADR-0032`); nothing inside it is
+read and it is counted as not analysed. A FAT12 or FAT16 volume there is
+read as one in a partition is, and its deleted files are not assessed.
 
 Where sector 0 lists no partition and carries a sign of a boot record
 that no filesystem identifies, the run fails closed in the same way

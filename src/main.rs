@@ -35,6 +35,7 @@ use taphonomy::fat_recovery::{Extraction, Listing, Output};
 use taphonomy::fat32::{FatBootSector, RootLocation};
 use taphonomy::filesystem::Identification;
 use taphonomy::gpt::{self, HeaderUsed};
+use taphonomy::ntfs_boot::NtfsBootSector;
 use taphonomy::validation::{Outcome, Validation};
 
 /// One line of usage, printed on any argument error.
@@ -512,6 +513,10 @@ impl Sink for StdoutSink<'_> {
                 say!(self.out, "    BOOT SECTOR REJECTED: {error}");
             }
             Event::BootSector(boot) => print_boot_sector(self.out, boot),
+            Event::NtfsBootRejected(error) => {
+                say!(self.out, "    BOOT SECTOR REJECTED: {error}");
+            }
+            Event::NtfsBootSector(boot) => print_ntfs_boot_sector(self.out, boot),
             Event::RootDirectoryUnread(error) => {
                 say!(self.out, "    ROOT DIRECTORY NOT ENUMERATED: {error}");
             }
@@ -1061,6 +1066,23 @@ fn heading_of(reached: Reached<'_>) -> String {
 ///
 /// `mismatched_type` is the partition's declared type where it disagrees
 /// with the filesystem observed, which a whole-image volume never has.
+/// Prints an NTFS volume's geometry and says that nothing inside it is read
+/// (`ADR-0032`).
+fn print_ntfs_boot_sector(out: &mut Report, boot: &NtfsBootSector) {
+    say!(out, "    bytes per sector     {}", boot.bytes_per_sector);
+    say!(out, "    sectors per cluster  {}", boot.sectors_per_cluster);
+    say!(out, "    cluster count        {}", boot.cluster_count);
+    say!(out, "    MFT first cluster    {}", boot.mft_cluster);
+    say!(out, "    MFT mirror cluster   {}", boot.mft_mirror_cluster);
+    say!(out, "    MFT record bytes     {}", boot.mft_record_bytes);
+    say!(out, "    index record bytes   {}", boot.index_record_bytes);
+    say!(out, "    volume id            {:#018x}", boot.volume_serial);
+    say!(
+        out,
+        "    NTFS: volume not analysed, only its boot sector is read"
+    );
+}
+
 fn print_identified(
     out: &mut Report,
     heading: &str,

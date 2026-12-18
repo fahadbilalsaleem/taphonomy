@@ -212,6 +212,12 @@ pub(crate) fn le_u32(sector: &[u8], offset: usize) -> u32 {
     ])
 }
 
+pub(crate) fn le_u64(sector: &[u8], offset: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&sector[offset..offset + 8]);
+    u64::from_le_bytes(bytes)
+}
+
 pub(crate) fn printable_ascii(bytes: &[u8]) -> Option<String> {
     if bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
         Some(String::from_utf8_lossy(bytes).trim_end().to_string())
@@ -256,8 +262,8 @@ pub fn identify(sector: &[u8]) -> Identification {
         observations.push(Observation::UnprintableOemName);
     }
 
-    // exFAT and NTFS place their identity in the OEM field. Both are
-    // recognised but not parsed; see ADR-0002.
+    // exFAT and NTFS place their identity in the OEM field. Neither is
+    // parsed here: `exfat_boot` and `ntfs_boot` read the volume's own fields.
     if oem == b"EXFAT   " {
         return Identification::Identified {
             filesystem: Filesystem::ExFat,

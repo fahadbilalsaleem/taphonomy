@@ -15,7 +15,9 @@
 //! names, and validate it against a reference digest the operator supplies.
 //! On an exFAT volume it reads every directory and live file, decides each
 //! deleted file in two phases, and with `--recover` recovers those that meet
-//! ADR-0022's conditions.
+//! ADR-0022's conditions. On an NTFS volume it parses the boot sector,
+//! checks it against the extent and reports the geometry; nothing inside the
+//! volume is read, and the volume stays a gap (ADR-0032).
 //!
 //! Recovery extracts to memory and reports a digest. With `--output` the
 //! same bytes are also written to a file in a directory the operator names,
@@ -78,6 +80,7 @@ pub mod fat_recovery;
 pub mod filesystem;
 pub mod gpt;
 pub mod hash;
+pub mod ntfs_boot;
 pub mod partition;
 pub mod validation;
 

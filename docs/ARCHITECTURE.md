@@ -1162,7 +1162,7 @@ it remains intent. `ADR-0011` Decision A defines the distinction.
 | Section | Where |
 | --- | --- |
 | 5.2 Evidence Management | `src/evidence.rs` opens evidence read-only; `src/hash.rs` computes SHA-256 (`ADR-0004`) |
-| 5.4 Analysis | `src/partition.rs` (MBR, `ADR-0005`), `src/gpt.rs` (GPT, `ADR-0025`), `src/filesystem.rs`, `src/fat.rs`, `src/fat32.rs` (FAT12, FAT16 and FAT32 boot sectors, `ADR-0028`), `src/fat_directory.rs`; exFAT in `src/exfat_boot.rs`, `src/exfat_directory.rs`, `src/exfat_claims.rs` and `src/analysis/exfat.rs` (`ADR-0019`, `ADR-0021`, `ADR-0022`, `ADR-0029`, `ADR-0030`, `ADR-0031`) |
+| 5.4 Analysis | `src/partition.rs` (MBR, `ADR-0005`), `src/gpt.rs` (GPT, `ADR-0025`), `src/filesystem.rs`, `src/fat.rs`, `src/fat32.rs` (FAT12, FAT16 and FAT32 boot sectors, `ADR-0028`), `src/fat_directory.rs`; exFAT in `src/exfat_boot.rs`, `src/exfat_directory.rs`, `src/exfat_claims.rs` and `src/analysis/exfat.rs` (`ADR-0019`, `ADR-0021`, `ADR-0022`, `ADR-0029`, `ADR-0030`, `ADR-0031`); NTFS's boot sector in `src/ntfs_boot.rs` (`ADR-0032`) |
 | 5.5 Recovery | `src/fat_recovery.rs` assesses and reads a deleted FAT12, FAT16 or FAT32 file (`ADR-0010`, `ADR-0028`), and `src/fat_claims.rs` finds the runs two deleted entries share (`ADR-0026`); `src/exfat_recovery.rs` extracts a deleted exFAT set that passed its conditions (`ADR-0022`); `src/extraction.rs` hashes and writes the artifact for both (`ADR-0015`, `ADR-0020`) |
 | 15 Evidence Boundary | `EvidenceFile`; asserted by `tests/read_only.rs` |
 | 16 Reader Abstraction | The `EvidenceReader` trait, `read_exact_at` (`ADR-0007`) |
@@ -1181,7 +1181,7 @@ it remains intent. `ADR-0011` Decision A defines the distinction.
 | --- | --- |
 | 5.6 Validation | Comparison against an operator's reference digest (`ADR-0013`); no structural validation |
 | 5.7 Reporting | A text report on standard output, with coverage (`ADR-0014`); no structured report |
-| 7 Filesystem Implementations | FAT12, FAT16, FAT32 and exFAT are analysed and recovered from (`ADR-0028`; exFAT's recovery accepted on public images, `ADR-0022` Appendix F and `ADR-0029` Appendix A); NTFS and TexFAT are identified and not analysed |
+| 7 Filesystem Implementations | FAT12, FAT16, FAT32 and exFAT are analysed and recovered from (`ADR-0028`; exFAT's recovery accepted on public images, `ADR-0022` Appendix F and `ADR-0029` Appendix A); NTFS's boot sector is parsed and its geometry reported, nothing inside the volume is read (`ADR-0032`); TexFAT is identified and not analysed |
 | 17 Virtual Evidence | Raw disk images and an in-memory test double; no physical or segmented evidence |
 | 13, 26 Dependency Direction, CLI Boundary | A binary over a library crate; `src/analysis.rs` (`ADR-0018`) is an application layer between the CLI and the domain modules it calls; no further internal layering exists |
 | 20 Result Model | An event stream and counts, `taphonomy::analysis::Event` and `RunCounts` (`ADR-0018`); no operation identity and no serialised result |

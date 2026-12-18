@@ -7,7 +7,14 @@ history.
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- NTFS volumes are identified by their boot sector, which is parsed, checked
+  against the extent and reported: bytes per sector, sectors per cluster,
+  cluster count, the first clusters of `$MFT` and `$MFTMirr`, the record
+  sizes and the volume id (`ADR-0032`). A boot sector that fails a check is
+  reported as rejected and counted. Nothing inside an NTFS volume is read, and
+  the volume stays a gap: `coverage` is never `complete` for it.
 
 ## 0.4.2 - 2026-12-18
 

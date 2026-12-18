@@ -45,6 +45,7 @@ use crate::filesystem::{
 };
 use crate::gpt::{self, ARRAY_BOUND, Entry as GptEntry, HeaderUsed, NotAnalysed as GptNotAnalysed};
 use crate::hash::Sha256Digest;
+use crate::ntfs_boot::{self, NtfsBootError, NtfsBootSector};
 use crate::partition::{
     Anomaly, BootRecordSign, MbrPartition, ParseError, PartitionTable, SECTOR_SIZE, SectorZero,
     classify_sector_zero, parse_mbr,
@@ -237,6 +238,13 @@ pub enum Event<'a> {
 
     /// A FAT12, FAT16 or FAT32 volume's validated boot sector.
     BootSector(&'a FatBootSector),
+
+    /// An NTFS volume's boot sector was refused (`ADR-0032`).
+    NtfsBootRejected(&'a NtfsBootError),
+
+    /// An NTFS volume's validated boot sector. Nothing inside the volume is
+    /// read, so the volume is counted as not analysed.
+    NtfsBootSector(&'a NtfsBootSector),
 
     /// A volume's root directory could not be enumerated.
     RootDirectoryUnread(&'a DirectoryError),
@@ -579,10 +587,11 @@ pub struct RunCounts {
     unidentified: usize,
 
     /// A partition whose filesystem was identified and is none of FAT12,
-    /// FAT16, FAT32 and exFAT, or is TexFAT, which is exFAT with two FATs.
+    /// FAT16, FAT32 and exFAT, or is TexFAT, which is exFAT with two FATs,
+    /// or is NTFS, whose boot sector is read and nothing more.
     unsupported: usize,
 
-    /// A FAT12, FAT16, FAT32 or exFAT volume whose boot sector or boot
+    /// A FAT12, FAT16, FAT32, exFAT or NTFS volume whose boot sector or boot
     /// regions were refused.
     boot_rejected: usize,
 
@@ -775,13 +784,14 @@ impl RunCounts {
         self.unidentified
     }
 
-    /// A partition whose filesystem was identified and is neither FAT32 nor
-    /// exFAT, or is TexFAT, which is exFAT with two FATs.
+    /// A partition whose filesystem was identified and is not analysed: TexFAT,
+    /// which is exFAT with two FATs, or NTFS, whose boot sector is read and
+    /// nothing more.
     pub const fn unsupported(&self) -> usize {
         self.unsupported
     }
 
-    /// A FAT32 or exFAT volume whose boot sector or boot regions were
+    /// A FAT, exFAT or NTFS volume whose boot sector or boot regions were
     /// refused.
     pub const fn boot_rejected(&self) -> usize {
         self.boot_rejected
@@ -1432,8 +1442,18 @@ fn report_volume<R: EvidenceReader>(
             exfat::report_identified(evidence, site, options, counts, sink);
             return;
         }
-        Some(_) => {
-            counts.unsupported += 1;
+        Some(Filesystem::Ntfs) => {
+            match ntfs_boot::parse_boot_sector(vbr, extent) {
+                Ok(boot) => {
+                    sink.record(Event::NtfsBootSector(&boot));
+                    // Nothing inside the volume is read: it stays a gap.
+                    counts.unsupported += 1;
+                }
+                Err(e) => {
+                    sink.record(Event::NtfsBootRejected(&e));
+                    counts.boot_rejected += 1;
+                }
+            }
             return;
         }
         None => {
@@ -3126,6 +3146,8 @@ mod tests {
                         self.0.push(format!("extent bytes {partition_bytes}"));
                     }
                 }
+                Event::NtfsBootSector(_) => self.0.push("ntfs boot sector".to_string()),
+                Event::NtfsBootRejected(e) => self.0.push(format!("ntfs rejected: {e}")),
                 Event::Anomalies(anomalies) => self
                     .0
                     .extend(anomalies.iter().map(|a| format!("anomaly {a}"))),
@@ -3268,6 +3290,87 @@ mod tests {
                 sector_count: PAST_TWO_TEBIBYTES
             }
         );
+    }
+
+    /// An NTFS volume's boot sector is read and the volume stays a gap: the
+    /// run is never complete, and no volume is counted as analysed.
+    #[test]
+    fn an_ntfs_volume_is_reported_and_stays_a_gap() {
+        let mut image = MemoryImage::new((61 + 586_881) * 512);
+        image.write(61 * 512, &crate::ntfs_boot::tests::sector());
+        let mut counts = RunCounts::default();
+        let mut heard = Heard(Vec::new());
+
+        report_partition(
+            &mut image,
+            1,
+            VolumeExtent {
+                start_lba: 61,
+                sector_count: 586_881,
+            },
+            Some(0x07),
+            false,
+            reporting(),
+            &mut counts,
+            &mut heard,
+        );
+
+        assert_eq!(heard.0, ["identified 1", "ntfs boot sector"]);
+        assert_eq!(counts.unsupported(), 1);
+        assert_eq!(counts.boot_rejected(), 0);
+        assert_eq!(counts.volumes_analysed(), 0);
+        assert_eq!(counts.coverage(), Coverage::NothingAnalysed);
+    }
+
+    /// A refused NTFS boot sector is counted as rejected, not as unsupported.
+    #[test]
+    fn an_ntfs_volume_whose_boot_sector_is_refused_is_counted_as_rejected() {
+        let mut image = MemoryImage::new((61 + 586_881) * 512);
+        image.write(61 * 512, &crate::ntfs_boot::tests::sector());
+        let mut counts = RunCounts::default();
+        let mut heard = Heard(Vec::new());
+
+        report_partition(
+            &mut image,
+            1,
+            VolumeExtent {
+                start_lba: 61,
+                sector_count: 1000,
+            },
+            None,
+            false,
+            reporting(),
+            &mut counts,
+            &mut heard,
+        );
+
+        assert_eq!(heard.0.len(), 2, "{:?}", heard.0);
+        assert!(heard.0[1].starts_with("ntfs rejected: volume declares"));
+        assert_eq!(counts.boot_rejected(), 1);
+        assert_eq!(counts.unsupported(), 0);
+        assert_eq!(counts.coverage(), Coverage::NothingAnalysed);
+    }
+
+    /// A volume with no partition table reaches the same arm through the
+    /// whole-image path.
+    #[test]
+    fn an_ntfs_volume_with_no_partition_table_is_reported() {
+        let sector = crate::ntfs_boot::tests::sector();
+        let mut image = MemoryImage::new(586_881 * 512);
+        let mut counts = RunCounts::default();
+        let mut heard = Heard(Vec::new());
+
+        report_whole_image(
+            &mut image,
+            &sector,
+            586_881,
+            reporting(),
+            &mut counts,
+            &mut heard,
+        );
+
+        assert_eq!(heard.0, ["ntfs boot sector"]);
+        assert_eq!(counts.unsupported(), 1);
     }
 
     /// The extent's fields are public: a start no offset can name makes the

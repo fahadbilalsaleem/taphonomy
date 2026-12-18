@@ -767,3 +767,87 @@ finding 9 on the ChangeLog alone, finding 10 on one wiki page. Finding
   doi:10.17632/krjsmdc65h.2), written by Windows 10, macOS and Linux,
   before stage 6 decides whether close times need a margin.
 * Read the paper and its corrigendum directly.
+
+## 2026-12-18, NTFS: what each implementation checks in the boot sector
+
+### Objective
+
+Establish, before Taphonomy parses an NTFS boot sector (`ADR-0032`), which
+fields the open implementations read and which values each refuses, so
+that the checks Taphonomy makes are chosen from what established readers
+do, and where they disagree the choice is deliberate.
+
+### Sources
+
+* The Sleuth Kit 4.12.1, `tsk/ntfs.c` (SHA-256
+  `16486306de0cf6196e80741d24905e4d662feb54ffe3fac67238e11198595892`),
+  Common Public License 1.0 (header). Read, not copied.
+* Linux 6.18, `fs/ntfs3/super.c` (SHA-256
+  `a36d6ec0dca3a7de8d92b8a673e38524407a929fb09326decf6edc82766d2062`),
+  GPL-2.0 (`SPDX-License-Identifier` line). Read, not copied.
+* ntfs-3g 2022.10.3, `libntfs-3g/bootsect.c` (SHA-256
+  `76197705368d5ae73331e4b02d3e92e76110a0293cc59d41532cd966ec6334a5`),
+  GPL-2.0-or-later (header). Read, not copied.
+* libfsntfs, `libfsntfs/libfsntfs_volume_header.c` from its `main` branch
+  on 2026-12-18 (SHA-256
+  `5ce7988754e4acbb7d2f21cd289854eeed7e2fd8fa9945c4568d7ae6ee2c0473`),
+  LGPL-3.0-or-later (header). Read, not copied.
+* NIST CFReDS, `dfr-01-ntfs` (image SHA-256 recorded in
+  `inputs/nist-ntfs/img-sha256.txt` of the research workspace), its boot
+  sector and last sector read.
+
+No complete public specification of the NTFS boot sector was found;
+Microsoft's `[MS-FSCC]` covers attribute values and control codes, not
+the boot sector.
+
+### Findings
+
+1. **Bytes per sector.** The Sleuth Kit refuses 0 and any value not a
+   multiple of 512 (`ntfs.c` 5295); ntfs3 refuses a value below 512 or
+   not a power of two (`super.c` 961-962); ntfs-3g accepts 256 to 4096
+   (`bootsect.c` 76-77); libfsntfs accepts exactly 256, 512, 1024, 2048
+   or 4096 (`libfsntfs_volume_header.c` 406-410).
+2. **Sectors per cluster.** The Sleuth Kit accepts only 1 to 128, powers
+   of two (`ntfs.c` 5307-5313). ntfs3 reads a value of `0xF4` or above as
+   `2^(256 - value)` sectors (`super.c` 896-901); ntfs-3g accepts 240 to
+   253 in that form and refuses a cluster above 2 MiB (`bootsect.c`
+   84-110); libfsntfs reads the same form for a value above 128, with a
+   shift of at most 12 (`libfsntfs_volume_header.c` 424-441).
+3. **Fields NTFS leaves zero.** Only ntfs-3g refuses a boot sector whose
+   reserved-sector, FAT, root-entry, small-sector, sectors-per-FAT or
+   large-sector field is not zero (`bootsect.c` 114-119).
+4. **Length against the device.** The Sleuth Kit does not refuse a
+   volume longer than its image; it lowers the last block it reads
+   (`ntfs.c` 5347-5350). ntfs3 warns of a "RAW NTFS volume" and mounts
+   it read-only (`super.c` 1087-1095). ntfs-3g refuses a volume whose
+   last sector it cannot seek to (`bootsect.c` 228-232).
+5. **`$MFT` and `$MFTMirr`.** ntfs3 refuses either first cluster at or
+   past the volume's sectors (`super.c` 985); ntfs-3g refuses either at
+   cluster 0 or below, and the two being equal (`bootsect.c` 158-160).
+   The Sleuth Kit's `ntfs.c` and libfsntfs's volume header code do not
+   compare the two.
+6. **The volume has one more sector than it counts.** On `dfr-01-ntfs`
+   the boot sector's total is 586,880 sectors and the partition holds
+   586,881; the last sector is a copy of the boot sector.
+
+### Implications
+
+* `ADR-0032` Decision A takes 512 to 4096 bytes per sector (two of four
+  refuse 256), the encoded cluster form with the 2 MiB cap (three of four
+  read it), and does not check the zero fields (one of four does).
+* A volume is refused only where its own sectors exceed the extent; the
+  backup boot sector beyond the counted sectors is not read in this
+  stage.
+
+### Confidence
+
+High for each finding as a statement of what the named file does at the
+named lines, read here; none of the four readers was run against crafted
+boot sectors. Finding 6 is measured on one image.
+
+### Follow-up
+
+* The acceptance of `ADR-0032` compares Taphonomy's geometry with The
+  Sleuth Kit's `fsstat` on NIST's 24 NTFS images and on volumes made with
+  `mkntfs`.
+* Read the backup boot sector in a later stage, with its own checks.

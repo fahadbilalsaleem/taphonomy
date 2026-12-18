@@ -162,8 +162,9 @@ about the evidence and also exits 0.
 
 Taphonomy is early, and deliberately narrow.
 
-* FAT12, FAT16, FAT32 and exFAT are analysed and recovered from. NTFS and
-  TexFAT are identified and reported as unsupported.
+* FAT12, FAT16, FAT32 and exFAT are analysed and recovered from. For NTFS
+  only the boot sector is read and its geometry reported; nothing inside the
+  volume is analysed. TexFAT is identified and reported as unsupported.
 * It reads disk images, not physical devices, and only MBR and GPT
   partition tables with 512-byte sectors. A volume with no partition table
   is read when sector 0 is a FAT12, FAT16, FAT32 or exFAT boot record that
