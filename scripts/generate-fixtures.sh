@@ -18,6 +18,7 @@
 #   od, sha256sum           coreutils
 #   truncate, tr            coreutils
 #   xz                      xz-utils
+#   mkntfs                  ntfs-3g
 #
 # No root privileges are required. No loop devices are used. No filesystem is
 # mounted. Every image is a regular file.
@@ -76,6 +77,7 @@ require tr coreutils
 # Expands the committed exFAT images below. They are the one input here that
 # no tool in this repository builds.
 require xz xz-utils
+require mkntfs "apt install ntfs-3g"
 
 mkdir -p "$OUT_DIR"
 
@@ -1955,6 +1957,34 @@ fixture_fat12_at_sector_0() {
 }
 
 # ---------------------------------------------------------------------------
+# 37. MBR, one NTFS partition made by mkntfs, holding no file of ours.
+#
+#     -T fakes every time as 1970-01-01, and with it the volume serial; without
+#     it two runs differ. The volume is 2 MiB (mkntfs refuses 1 MiB), made in
+#     a scratch file and copied into the partition.
+# ---------------------------------------------------------------------------
+fixture_ntfs_mbr() {
+    local path="$OUT_DIR/ntfs-mbr.img" sectors=4096 work
+    work="$(mktemp -d)"
+    printf 'ntfs-mbr.img\n'
+    blank_image "$path" $((PART_START + sectors))
+
+    sfdisk --quiet --no-tell-kernel "$path" >/dev/null <<EOF
+label: dos
+label-id: 0x4e544653
+unit: sectors
+${path}1 : start=${PART_START}, size=${sectors}, type=7
+EOF
+
+    blank_image "$work/volume" "$sectors"
+    mkntfs -F -q -f -T -s "$SECTOR" -c 4096 -p "$PART_START" "$work/volume"
+    dd if="$work/volume" of="$path" bs="$SECTOR" seek="$PART_START" \
+        conv=notrunc status=none
+    rm -rf "$work"
+    note "one NTFS partition, type 0x07, LBA ${PART_START}, 2 MiB"
+}
+
+# ---------------------------------------------------------------------------
 
 printf 'Generating fixtures in %s\n\n' "$OUT_DIR"
 
@@ -1996,6 +2026,7 @@ fixture_fat12_fragmented_deleted
 fixture_fat16_root_full
 fixture_fat12_boundary
 fixture_fat12_at_sector_0
+fixture_ntfs_mbr
 
 # ---------------------------------------------------------------------------
 # The two exFAT images EXP-0009 measured.

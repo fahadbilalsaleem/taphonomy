@@ -32,12 +32,13 @@ volumes are reached by `analyse_image` through its seeds (`ADR-0028`).
 `NAME.ntfs.seed`: the volume's boot sector (and the MBR before it) and the
 first 200 sectors of its `$MFT`, because a whole volume is over the input
 limit. A volume whose `$MFT` lies past the 262,144 sectors a fuzz image holds
-is named and left out, with the reason.
+is named and left out, with the reason. CI gives it a directory holding the
+fixture `ntfs-mbr.img`.
 
-One seed for each fixture except four whose seed is over the 131,072-byte
-input limit: the two `fat32-fragmented-*` (about 66 MB each),
-`fat12-boundary.img` (about 4 MB) and `fat16-root-full.img` (135,197
-bytes). `MADE`, the six volumes written
+One seed for each fixture except `ntfs-mbr.img`, seeded as above, and four
+whose seed is over the 131,072-byte input limit: the two
+`fat32-fragmented-*` (about 66 MB each), `fat12-boundary.img` (about 4 MB)
+and `fat16-root-full.img` (135,197 bytes). `MADE`, the six volumes written
 by `scripts/experiments/exp-0011-claims-images.sh`, adds each bare and
 wrapped in an MBR (`scripts/experiments/mbr-wrap-sparse.py`), since the analysis reads a
 volume only inside a partition table. `SEEDS` must not exist.

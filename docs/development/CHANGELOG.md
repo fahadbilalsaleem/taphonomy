@@ -29,6 +29,10 @@ history.
   counted as a partition not read. A fuzz target, `ntfs_mft`, drives the
   reader.
 
+- A generated NTFS fixture, `ntfs-mbr.img`, made by `mkntfs`: generating the
+  fixtures now needs `ntfs-3g`. The tests read every record of its `$MFT`,
+  and CI replays `ntfs_mft` over a seed made from it.
+
 ## 0.4.2 - 2026-12-18
 
 ### Changed

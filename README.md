@@ -98,7 +98,7 @@ one on first build. The test fixtures are built from ordinary filesystem
 tools:
 
 ```sh
-sudo apt install fdisk gdisk dosfstools mtools xz-utils
+sudo apt install fdisk gdisk dosfstools mtools ntfs-3g xz-utils
 git clone https://github.com/fahadbilalsaleem/taphonomy
 cd taphonomy
 cargo build --release

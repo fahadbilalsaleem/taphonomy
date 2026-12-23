@@ -389,10 +389,10 @@ What remains uncovered:
 
 * GPT has no target, because the crate does not analyse it. NTFS has one,
   `ntfs_mft` (`ADR-0033`), reaching the boot sector, `$MFT`, records,
-  attributes and run lists. CI's replay (`.github/workflows/ci.yml`) does not
-  run it yet: its only seeds come from NIST's images (a volume's boot sector
-  and first `$MFT` sectors, made by `scripts/fuzz-seeds.sh`) and none is
-  committed.
+  attributes and run lists. CI's replay (`.github/workflows/ci.yml`) runs it
+  over one `mkntfs` volume (`fixtures/partition/ntfs-mbr.img`), which holds
+  only the system files, and the committed regression inputs; no seed from
+  NIST's images is committed.
   FAT12 and FAT16 are analysed now (`ADR-0028` stage 2) and no seed holds
   a FAT12 or FAT16 volume, so `analyse_image` reaches their code only by
   mutation.
