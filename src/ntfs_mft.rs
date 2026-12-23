@@ -16,7 +16,7 @@ use crate::filesystem::VolumeExtent;
 use crate::ntfs_boot::NtfsBootSector;
 use crate::ntfs_record::{
     ATTRIBUTE_COMPRESSED, ATTRIBUTE_ENCRYPTED, ATTRIBUTE_SPARSE, AttributeError, Body, MftRecord,
-    RecordError,
+    RecordError, TYPE_ATTRIBUTE_LIST, TYPE_DATA,
 };
 use crate::ntfs_runs::{DataRun, RunError, decode_runs};
 
@@ -24,10 +24,6 @@ use crate::ntfs_runs::{DataRun, RunError, decode_runs};
 /// the format: a 4096-byte record holds at most 2,016 runs, so this guards a
 /// decoder defect and a larger record size.
 pub const MAX_MFT_RUNS: usize = 4096;
-
-/// Attribute type codes S1 looks for.
-const TYPE_ATTRIBUTE_LIST: u32 = 0x20;
-const TYPE_DATA: u32 = 0x80;
 
 /// Bounds of the project's own, which a test makes small.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

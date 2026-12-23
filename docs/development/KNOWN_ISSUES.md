@@ -389,10 +389,11 @@ What remains uncovered:
 
 * GPT has no target, because the crate does not analyse it. NTFS has one,
   `ntfs_mft` (`ADR-0033`), reaching the boot sector, `$MFT`, records,
-  attributes and run lists. CI's replay (`.github/workflows/ci.yml`) runs it
-  over one `mkntfs` volume (`fixtures/partition/ntfs-mbr.img`), which holds
-  only the system files, and the committed regression inputs; no seed from
-  NIST's images is committed.
+  attributes, run lists and the live listing (`ADR-0034`). CI's replay
+  (`.github/workflows/ci.yml`) runs it over one `mkntfs` volume
+  (`fixtures/partition/ntfs-mbr.img`), which holds only the system files,
+  and the committed regression inputs; no seed from NIST's images is
+  committed.
   FAT12 and FAT16 are analysed now (`ADR-0028` stage 2) and no seed holds
   a FAT12 or FAT16 volume, so `analyse_image` reaches their code only by
   mutation.
@@ -567,6 +568,30 @@ Recorded in `ADR-0014` Appendix E and `ADR-0022` section 11.
 
 ---
 
+## NTFS: live files are listed, deleted files are not assessed
+
+An NTFS volume's live files, directories and named data streams are
+listed from its `$MFT` records (`ADR-0034`). Every listed volume counts
+one gap, `NTFS deleted not assessed`, whatever its records hold, and
+nothing is recovered or extracted from the volume.
+
+* No `$ATTRIBUTE_LIST` is followed. What the base record holds is listed,
+  and the record is counted under `NTFS records not listed`: names,
+  streams or the size may lie in other records.
+* No directory index is read. A path is built from each name's parent
+  reference; a name whose path cannot be built is printed as an orphan
+  with the reason.
+* No time is printed and no file content is read.
+* A record that is not in use, or is an extension record, is only counted.
+  An in-use base record with no name lists only its named streams.
+* The bounds on records, parent records read and depth are the project's
+  own; the first two end the listing and say so.
+* Compared with `fls` on NIST's NTFS images and on volumes written through
+  ntfs-3g. None of them holds a live orphan, a loop or a stale parent
+  sequence; those are tested on built records.
+
+---
+
 ## A sector 0 that is both a boot record and a partition table is not read
 
 A volume with no partition table is read when sector 0 is a volume boot
@@ -575,12 +600,9 @@ a boot record and also lists one or more used entries, the run fails
 closed: it reports the sector as ambiguous, analyses nothing, and
 reports `coverage none`. That case is not measured on any public image.
 
-An NTFS volume at sector 0 has its boot sector parsed and its geometry
-reported, and its `$MFT` read and checked, as in a partition (`ADR-0032`,
-`ADR-0033`); no file is listed and it is counted as not analysed (or, where
-its `$MFT` is refused, as an NTFS `$MFT` refused). A FAT12 or FAT16 volume
-there is read as one in a partition is, and its deleted files are not
-assessed.
+An NTFS volume at sector 0 is read and listed as one in a partition is
+(`ADR-0032`, `ADR-0033`, `ADR-0034`). A FAT12 or FAT16 volume there is
+read as one in a partition is, its deleted files assessed (`ADR-0028`).
 
 Where sector 0 lists no partition and carries a sign of a boot record
 that no filesystem identifies, the run fails closed in the same way

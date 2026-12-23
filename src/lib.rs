@@ -16,8 +16,10 @@
 //! On an exFAT volume it reads every directory and live file, decides each
 //! deleted file in two phases, and with `--recover` recovers those that meet
 //! ADR-0022's conditions. On an NTFS volume it parses the boot sector,
-//! checks it against the extent and reports the geometry; nothing inside the
-//! volume is read, and the volume stays a gap (ADR-0032).
+//! checks it against the extent and reports the geometry (ADR-0032), reads
+//! the `$MFT` (ADR-0033) and lists the live files, directories and named
+//! streams; deleted files are not assessed, and the volume keeps a gap
+//! (ADR-0034).
 //!
 //! Recovery extracts to memory and reports a digest. With `--output` the
 //! same bytes are also written to a file in a directory the operator names,
@@ -81,6 +83,7 @@ pub mod filesystem;
 pub mod gpt;
 pub mod hash;
 pub mod ntfs_boot;
+pub mod ntfs_list;
 pub mod ntfs_mft;
 pub mod ntfs_record;
 pub mod ntfs_runs;

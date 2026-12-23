@@ -903,3 +903,55 @@ named lines, read here; none of the four was run against a torn record.
 
 * Measure torn records on volumes from a device that lost power during a
   write, which no public image here holds.
+
+## 2026-12-23, NTFS: names and parent references in the open implementations
+
+### Objective
+
+Establish, before Taphonomy lists an NTFS volume's live files
+(`ADR-0034`), how the open implementations treat a file's DOS name, a
+parent reference whose sequence number is 0 or does not match, and a file
+with more than one name.
+
+### Sources
+
+* The Sleuth Kit 4.12.1, `tsk/ntfs_dent.cpp` (SHA-256
+  `bc7bae3fb6f5b9d5d0964acc26a321862052ce76a605015b94b1df3cf7a9377e`),
+  Common Public License 1.0 (header). Read, not copied.
+* ntfs-3g 2022.10.3, `libntfs-3g/mft.c` (SHA-256
+  `65c8b939fcec6b115e7b3ac90b9d43711825653e996fc22c842b505c5893523b`),
+  GPL-2.0-or-later (header). Read, not copied.
+* libfsntfs, branch `main` on 2026-12-10, its NTFS format document in
+  AsciiDoc (SHA-256
+  `dad8bb279aeac0d0390f3e645ee6117a590bc86137e4aef9ef010ddae77d2d18`),
+  GNU Free Documentation License 1.3 or later. Read, not copied.
+
+### Findings
+
+1. **The Sleuth Kit gives a DOS name no entry of its own.** It adds the
+   name as the short name of the entry before it when both refer to the same
+   record, and otherwise passes over it (`ntfs_dent.cpp` 535-552).
+2. **ntfs-3g refuses a reference whose sequence number differs from the
+   record's, and does not check one that is 0** (`mft.c` 371-377).
+3. **A hard link is another `$FILE_NAME` in the same record**, with its own
+   parent reference; a record can also hold a DOS and Windows name beside a
+   POSIX one (libfsntfs's document, 1009-1018).
+
+### Implications
+
+`ADR-0034` Decision A lists one line for each parent and name and a DOS name
+only where there is no other, so that a file known only by it is not left
+out. Decision B is stricter than ntfs-3g: a sequence number of 0 is
+compared like any other, because a path built on a reference that was not
+checked could be wrong.
+
+### Confidence
+
+High for each finding as a statement of what the named file does or says at
+the named lines, read here. None of the three was run against a volume
+holding a reference with sequence number 0.
+
+### Follow-up
+
+* Deleted records keep a parent reference whose record may have been used
+  again: the same comparison decides whether their path is known.

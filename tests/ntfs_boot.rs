@@ -1,6 +1,6 @@
-//! What a run prints for an NTFS volume (`ADR-0032`, `ADR-0033`): the
-//! geometry of its boot sector, its `$MFT`, the line saying no file is
-//! listed, and a coverage that is never complete. The geometry is
+//! What a run prints for an NTFS volume (`ADR-0032`, `ADR-0033`,
+//! `ADR-0034`): the geometry of its boot sector, its `$MFT`, the listing's
+//! counts, and a coverage that is never complete. The geometry is
 //! `dfr-01-ntfs`'s, as The Sleuth Kit's `fsstat` reports it. The image is
 //! built here and holds a boot sector and `$MFT`'s record 0.
 
@@ -92,11 +92,14 @@ fn an_ntfs_volume_prints_its_geometry_and_stays_a_gap() {
     let output = run_on_ntfs_partition("good.img", 586_880, true);
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    let block = "partition 1   filesystem NTFS\n    bytes per sector     512\n    sectors per cluster  8\n    cluster count        73360\n    MFT first cluster    4\n    MFT mirror cluster   36680\n    MFT record bytes     1024\n    index record bytes   4096\n    volume id            0x1fc905327871d29f\n    MFT records          4 of 1024 bytes\n    MFT runs             1 (first at cluster 4, 1 clusters)\n    MFT data bytes       4096 (valid 4096)\n    NTFS: volume not analysed, the MFT is read, no file is listed\n";
+    let block = "partition 1   filesystem NTFS\n    bytes per sector     512\n    sectors per cluster  8\n    cluster count        73360\n    MFT first cluster    4\n    MFT mirror cluster   36680\n    MFT record bytes     1024\n    index record bytes   4096\n    volume id            0x1fc905327871d29f\n    MFT records          4 of 1024 bytes\n    MFT runs             1 (first at cluster 4, 1 clusters)\n    MFT data bytes       4096 (valid 4096)\n      r5        counted: root is not a directory in use\n    NTFS records         0 not in use, 3 unused, 0 unwritten, 0 extension, 1 without a name, 0 orphan names\n    NTFS not listed      0 refused, 0 not read, 0 with an $ATTRIBUTE_LIST, 1 unusable root, 0 past a bound\n    NTFS: deleted files not assessed\n";
     assert!(stdout.contains(block), "{stdout}");
-    assert!(stdout.contains("coverage     none"), "{stdout}");
-    assert!(stdout.contains("filesystems not analysed   1"), "{stdout}");
-    assert_eq!(output.status.code(), Some(3));
+    assert!(stdout.contains("coverage     incomplete"), "{stdout}");
+    assert!(stdout.contains("volumes analysed           1"), "{stdout}");
+    assert!(stdout.contains("NTFS records not listed    1"), "{stdout}");
+    assert!(stdout.contains("NTFS deleted not assessed  1"), "{stdout}");
+    assert!(!stdout.contains("filesystems not analysed"), "{stdout}");
+    assert_eq!(output.status.code(), Some(0));
 }
 
 #[test]
@@ -110,7 +113,7 @@ fn a_refused_ntfs_mft_is_reported_and_counted_instead_of_unsupported() {
     );
     assert!(stdout.contains("NTFS MFTs refused          1"), "{stdout}");
     assert!(!stdout.contains("filesystems not analysed"), "{stdout}");
-    assert!(!stdout.contains("no file is listed"), "{stdout}");
+    assert!(!stdout.contains("deleted files not assessed"), "{stdout}");
     assert_eq!(output.status.code(), Some(3));
 }
 

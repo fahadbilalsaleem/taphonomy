@@ -33,6 +33,11 @@ const NON_RESIDENT_HEADER_TOTAL: usize = 0x48;
 /// The largest compression unit, as a power of two of clusters.
 const MAX_COMPRESSION_UNIT: u8 = 16;
 
+/// Attribute type codes the NTFS stages look for.
+pub(crate) const TYPE_ATTRIBUTE_LIST: u32 = 0x20;
+pub(crate) const TYPE_FILE_NAME: u32 = 0x30;
+pub(crate) const TYPE_DATA: u32 = 0x80;
+
 pub const FLAG_IN_USE: u16 = 0x0001;
 pub const FLAG_DIRECTORY: u16 = 0x0002;
 

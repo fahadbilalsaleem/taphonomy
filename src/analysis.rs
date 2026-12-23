@@ -46,6 +46,7 @@ use crate::filesystem::{
 use crate::gpt::{self, ARRAY_BOUND, Entry as GptEntry, HeaderUsed, NotAnalysed as GptNotAnalysed};
 use crate::hash::Sha256Digest;
 use crate::ntfs_boot::{self, NtfsBootError, NtfsBootSector};
+use crate::ntfs_list::{self, Item as NtfsItem, ListLimits, ListSummary};
 use crate::ntfs_mft::{Mft, MftLimits, MftOpenError, MftSummary};
 use crate::partition::{
     Anomaly, BootRecordSign, MbrPartition, ParseError, PartitionTable, SECTOR_SIZE, SectorZero,
@@ -246,9 +247,14 @@ pub enum Event<'a> {
     /// An NTFS volume's validated boot sector.
     NtfsBootSector(&'a NtfsBootSector),
 
-    /// An NTFS volume's `$MFT` was read and checked (`ADR-0033`). No file is
-    /// listed, so the volume is counted as not analysed.
+    /// An NTFS volume's `$MFT` was read and checked (`ADR-0033`).
     NtfsMft(&'a MftSummary),
+
+    /// One line of an NTFS volume's live listing (`ADR-0034`).
+    NtfsEntry(&'a NtfsItem<'a>),
+
+    /// An NTFS volume's listing ended.
+    NtfsListed(&'a ListSummary),
 
     /// An NTFS volume's `$MFT` was refused: the structure is damaged or not
     /// followed, which is not the same finding as an unsupported volume.
@@ -595,8 +601,8 @@ pub struct RunCounts {
     unidentified: usize,
 
     /// A partition whose filesystem was identified and is none of FAT12,
-    /// FAT16, FAT32 and exFAT, or is TexFAT, which is exFAT with two FATs,
-    /// or is NTFS, whose boot sector and `$MFT` are read and no file listed.
+    /// FAT16, FAT32, exFAT and NTFS, or is TexFAT, which is exFAT with two
+    /// FATs.
     unsupported: usize,
 
     /// A FAT12, FAT16, FAT32, exFAT or NTFS volume whose boot sector or boot
@@ -607,6 +613,13 @@ pub struct RunCounts {
     /// refused (`ADR-0033`). Counted instead of `unsupported`: a damaged
     /// structure and a format not analysed are different findings.
     ntfs_mft_refused: usize,
+
+    /// An NTFS record refused, not read, holding an `$ATTRIBUTE_LIST` or past
+    /// a bound, and an unusable record 5 (`ADR-0034`).
+    ntfs_records_not_listed: usize,
+
+    /// An NTFS volume listed: its deleted files are not assessed.
+    ntfs_deleted_not_assessed: usize,
 
     /// A FAT12, FAT16, FAT32 or exFAT volume whose root directory could not
     /// be enumerated.
@@ -798,8 +811,7 @@ impl RunCounts {
     }
 
     /// A partition whose filesystem was identified and is not analysed: TexFAT,
-    /// which is exFAT with two FATs, or NTFS, whose boot sector and `$MFT` are
-    /// read and no file listed.
+    /// which is exFAT with two FATs.
     pub const fn unsupported(&self) -> usize {
         self.unsupported
     }
@@ -813,6 +825,16 @@ impl RunCounts {
     /// An NTFS volume whose `$MFT` was refused.
     pub const fn ntfs_mft_refused(&self) -> usize {
         self.ntfs_mft_refused
+    }
+
+    /// NTFS records left out of a listing, wholly or in part.
+    pub const fn ntfs_records_not_listed(&self) -> usize {
+        self.ntfs_records_not_listed
+    }
+
+    /// NTFS volumes listed, whose deleted files are not assessed.
+    pub const fn ntfs_deleted_not_assessed(&self) -> usize {
+        self.ntfs_deleted_not_assessed
     }
 
     /// A FAT32 or exFAT volume whose root directory could not be enumerated.
@@ -1039,6 +1061,8 @@ impl RunCounts {
             + self.unsupported
             + self.boot_rejected
             + self.ntfs_mft_refused
+            + self.ntfs_records_not_listed
+            + self.ntfs_deleted_not_assessed
             + self.root_unread
             + self.not_decided
             + self.not_assessed
@@ -1468,8 +1492,17 @@ fn report_volume<R: EvidenceReader>(
                     match Mft::open(evidence, &boot, extent, MftLimits::default()) {
                         Ok(mft) => {
                             sink.record(Event::NtfsMft(&mft.summary()));
-                            // No file is listed yet: the volume stays a gap.
-                            counts.unsupported += 1;
+                            counts.volumes_analysed += 1;
+                            // Whatever its records hold (`ADR-0034`).
+                            counts.ntfs_deleted_not_assessed += 1;
+                            let limits = ListLimits::new(MAX_DEPTH);
+                            let listed = ntfs_list::list(evidence, &mft, limits, &mut |item| {
+                                sink.record(Event::NtfsEntry(&item));
+                            });
+                            sink.record(Event::NtfsListed(&listed));
+                            let left = usize::try_from(listed.not_listed()).unwrap_or(usize::MAX);
+                            counts.ntfs_records_not_listed =
+                                counts.ntfs_records_not_listed.saturating_add(left);
                         }
                         // The evidence failing says nothing about the volume.
                         Err(MftOpenError::Unreadable(error)) => {
@@ -2498,7 +2531,7 @@ mod tests {
         // `ADR-0017` Decision D adds, and a partition entry dropped as
         // malformed. Five are unreachable from any fixture, so this is the
         // only place they are exercised.
-        let kinds: [fn(&mut RunCounts); 16] = [
+        let kinds: [fn(&mut RunCounts); 18] = [
             |counts| counts.table_unread += 1,
             |counts| counts.table_rejected += 1,
             |counts| counts.partitions_anomalous += 1,
@@ -2508,6 +2541,8 @@ mod tests {
             |counts| counts.unsupported += 1,
             |counts| counts.boot_rejected += 1,
             |counts| counts.ntfs_mft_refused += 1,
+            |counts| counts.ntfs_records_not_listed += 1,
+            |counts| counts.ntfs_deleted_not_assessed += 1,
             |counts| counts.root_unread += 1,
             |counts| counts.not_assessed += 1,
             |counts| counts.not_extracted += 1,
@@ -3190,6 +3225,8 @@ mod tests {
                 Event::NtfsBootRejected(e) => self.0.push(format!("ntfs rejected: {e}")),
                 Event::NtfsMft(_) => self.0.push("ntfs mft".to_string()),
                 Event::NtfsMftRefused(e) => self.0.push(format!("ntfs mft refused: {e}")),
+                Event::NtfsEntry(_) => self.0.push("ntfs entry".to_string()),
+                Event::NtfsListed(_) => self.0.push("ntfs listed".to_string()),
                 Event::Anomalies(anomalies) => self
                     .0
                     .extend(anomalies.iter().map(|a| format!("anomaly {a}"))),
@@ -3358,12 +3395,46 @@ mod tests {
             &mut heard,
         );
 
-        assert_eq!(heard.0, ["identified 1", "ntfs boot sector", "ntfs mft"]);
-        assert_eq!(counts.unsupported(), 1);
+        // The one line is record 5, which this `$MFT` does not hold.
+        assert_eq!(
+            heard.0,
+            [
+                "identified 1",
+                "ntfs boot sector",
+                "ntfs mft",
+                "ntfs entry",
+                "ntfs listed"
+            ]
+        );
+        assert_eq!(counts.unsupported(), 0);
         assert_eq!(counts.boot_rejected(), 0);
         assert_eq!(counts.ntfs_mft_refused(), 0);
-        assert_eq!(counts.volumes_analysed(), 0);
-        assert_eq!(counts.coverage(), Coverage::NothingAnalysed);
+        assert_eq!(counts.volumes_analysed(), 1);
+        assert_eq!(counts.ntfs_records_not_listed(), 1);
+        assert_eq!(counts.ntfs_deleted_not_assessed(), 1);
+        assert_eq!(counts.coverage(), Coverage::Incomplete);
+    }
+
+    /// An NTFS volume whose records are all in use may still have lost files:
+    /// their records were used again.
+    #[test]
+    fn a_volume_with_no_record_out_of_use_is_still_incomplete() {
+        use crate::ntfs_record::tests::record;
+        use crate::ntfs_record::{FLAG_DIRECTORY, FLAG_IN_USE};
+
+        let mut mft = crate::ntfs_mft::tests::mft_record(crate::ntfs_mft::tests::data(2, 8));
+        for number in 1..8 {
+            let directory = if number == 5 { FLAG_DIRECTORY } else { 0 };
+            mft.extend(record(1024, FLAG_IN_USE | directory, &[]));
+        }
+        let mut image = crate::ntfs_mft::tests::image(&[(4, &mft)]);
+        image.write(61 * 512, &crate::ntfs_boot::tests::sector());
+
+        let (counts, _) = ntfs_partition(&mut image);
+
+        assert_eq!(counts.ntfs_records_not_listed(), 0);
+        assert_eq!(counts.gaps(), 1);
+        assert_eq!(counts.coverage(), Coverage::Incomplete);
     }
 
     fn ntfs_partition(image: &mut MemoryImage) -> (RunCounts, Heard) {
@@ -3466,8 +3537,12 @@ mod tests {
             &mut heard,
         );
 
-        assert_eq!(heard.0, ["ntfs boot sector", "ntfs mft"]);
-        assert_eq!(counts.unsupported(), 1);
+        assert_eq!(
+            heard.0,
+            ["ntfs boot sector", "ntfs mft", "ntfs entry", "ntfs listed"]
+        );
+        assert_eq!(counts.unsupported(), 0);
+        assert_eq!(counts.volumes_analysed(), 1);
     }
 
     /// The extent's fields are public: a start no offset can name makes the

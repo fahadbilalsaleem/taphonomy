@@ -9,6 +9,16 @@ history.
 
 ### Added
 
+- An NTFS volume's live files, directories and named data streams are
+  listed from its `$MFT` records, with paths built from parent references
+  (`ADR-0034`). The volume is counted as analysed and keeps one gap,
+  `NTFS deleted not assessed`; records refused, not read, holding an
+  `$ATTRIBUTE_LIST` or past a bound, and an unusable root, are counted as
+  `NTFS records not listed`. An image whose only volume is NTFS now reports
+  `coverage incomplete` and exits 0 where it reported `none` and exited 3.
+  `scripts/experiments/ntfs-list-check.py` compares the listing with The
+  Sleuth Kit's `fls`.
+
 - NTFS volumes are identified by their boot sector, which is parsed, checked
   against the extent and reported: bytes per sector, sectors per cluster,
   cluster count, the first clusters of `$MFT` and `$MFTMirr`, the record

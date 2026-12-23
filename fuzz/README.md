@@ -11,18 +11,19 @@ here is part of the release binary; this directory has its own
 - `exfat_reader`: drives the exFAT reader directly (live tree, bitmap
   check, claims) over each partition and over the whole image as one
   volume.
-- `ntfs_mft`: drives the NTFS boot sector, `$MFT` open, up to 64 records,
-  their attributes and the run list of each non-resident one, over each
-  partition and over the whole image as one volume. Its mutator also
+- `ntfs_mft`: drives the NTFS boot sector, `$MFT` open, the live listing
+  (`ADR-0034`) and up to 64 records, their attributes and the run list of
+  each non-resident one, over each partition and over the whole image as
+  one volume. Its mutator also
   rewrites the end-of-sector words of every `FILE` record
   (`reseal_ntfs_records`), so a mutated record reaches the checks after its
   fixups.
 
 The input format and the checksum-resealing mutator are in
 `fuzz_targets/sparse.rs`. Not covered: GPT (the crate does not analyse it),
-NTFS beyond `$MFT`'s records (no file is listed yet) and the CLI's rendering
-in `src/main.rs`. FAT12 and FAT16
-volumes are reached by `analyse_image` through its seeds (`ADR-0028`).
+NTFS beyond `$MFT`'s records and the CLI's rendering in `src/main.rs`.
+FAT12 and FAT16 volumes are reached by `analyse_image` through its seeds
+(`ADR-0028`).
 
 ## Seeds
 

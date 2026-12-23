@@ -1,8 +1,8 @@
 //! The NTFS boot sector: its geometry, checked against the space it occupies.
 //!
-//! Stage S0 of NTFS support (`ADR-0032`). Nothing inside the volume is read:
-//! the boot sector is the 512 bytes `identify` already read, and the volume
-//! stays a gap in the run's coverage.
+//! Stage S0 of NTFS support (`ADR-0032`). This module reads nothing: the boot
+//! sector is the 512 bytes `identify` already read. The `$MFT` it locates is
+//! read by `ntfs_mft` (`ADR-0033`) and listed by `ntfs_list` (`ADR-0034`).
 //!
 //! Which fields are checked, and how, was settled by reading how The Sleuth
 //! Kit, Linux `ntfs3`, `ntfs-3g` and `libfsntfs` decide a volume is NTFS; no

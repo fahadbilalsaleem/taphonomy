@@ -1,7 +1,8 @@
 //! Drives the NTFS `$MFT` reader over each partition of a sparse image and
 //! over the whole image as one volume: the boot sector, `$MFT`'s own
 //! record, up to 64 records, every attribute of each, and the run list of
-//! every non-resident one (`ADR-0033`).
+//! every non-resident one (`ADR-0033`), and the live listing with small
+//! bounds (`ADR-0034`).
 //!
 //! The whole image is tried as a volume at sector 0 because the analysis
 //! reads a volume only inside a partition table, and the made volumes are
@@ -17,6 +18,7 @@ use sparse::{SECTOR, SparseImage};
 use taphonomy::evidence::EvidenceReader;
 use taphonomy::filesystem::{VBR_SIZE, VolumeExtent};
 use taphonomy::ntfs_boot::parse_boot_sector;
+use taphonomy::ntfs_list::{ListLimits, list};
 use taphonomy::ntfs_mft::{MAX_MFT_RUNS, Mft, MftLimits};
 use taphonomy::ntfs_record::Body;
 use taphonomy::ntfs_runs::decode_runs;
@@ -69,6 +71,12 @@ fuzz_target!(|data: &[u8]| {
         let Ok(mft) = Mft::open(&mut image, &boot, extent, MftLimits::default()) else {
             continue;
         };
+        let limits = ListLimits {
+            records: RECORDS,
+            parent_reads: 4 * RECORDS,
+            depth: 8,
+        };
+        list(&mut image, &mft, limits, &mut |_| {});
         for number in 0..mft.summary().record_count.min(RECORDS) {
             let Ok(record) = mft.read_record(&mut image, number) else {
                 continue;

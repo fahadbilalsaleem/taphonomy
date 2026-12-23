@@ -1,6 +1,6 @@
 //! The NTFS reader over a volume a real formatter made: `ntfs-mbr.img`,
 //! `mkntfs` 2022.10.3 (`scripts/generate-fixtures.sh`). The command line
-//! opens `$MFT` but reads no record, so `read_record` is called here.
+//! lists the records in use; `read_record` is called here on every one.
 //!
 //! Run `./scripts/generate-fixtures.sh` before these tests.
 
@@ -18,18 +18,18 @@ const EXTENT: VolumeExtent = VolumeExtent {
 };
 
 #[test]
-fn an_mkntfs_volume_prints_its_geometry_and_stays_a_gap() {
+fn an_mkntfs_volume_is_listed_and_stays_a_gap() {
     let output = Command::new(env!("CARGO_BIN_EXE_taphonomy"))
         .arg(FIXTURE)
         .output()
         .expect("running the binary");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    let block = "partition 1   filesystem NTFS\n    bytes per sector     512\n    sectors per cluster  8\n    cluster count        511\n    MFT first cluster    4\n    MFT mirror cluster   255\n    MFT record bytes     1024\n    index record bytes   4096\n    volume id            0x34f5ee1202469ff7\n    MFT records          27 of 1024 bytes\n    MFT runs             1 (first at cluster 4, 7 clusters)\n    MFT data bytes       27648 (valid 27648)\n    NTFS: volume not analysed, the MFT is read, no file is listed\n";
+    let block = "partition 1   filesystem NTFS\n    bytes per sector     512\n    sectors per cluster  8\n    cluster count        511\n    MFT first cluster    4\n    MFT mirror cluster   255\n    MFT record bytes     1024\n    index record bytes   4096\n    volume id            0x34f5ee1202469ff7\n    MFT records          27 of 1024 bytes\n    MFT runs             1 (first at cluster 4, 7 clusters)\n    MFT data bytes       27648 (valid 27648)\n      r0        file              27648 bytes  /$MFT\n      r1        file              4096 bytes  /$MFTMirr\n      r2        file              262144 bytes  /$LogFile\n      r3        file              0 bytes  /$Volume\n      r4        file              2560 bytes  /$AttrDef\n      r6        file              64 bytes  /$Bitmap\n      r7        file              8192 bytes  /$Boot\n      r8        file              0 bytes  /$BadClus\n      r8        stream            2093056 bytes  $Bad\n      r9        file              no data  /$Secure\n      r9        stream            262396 bytes  $SDS\n      r10       file              131072 bytes  /$UpCase\n      r10       stream            32 bytes  $Info\n      r11       directory         /$Extend\n      r24       file              no data  /$Extend/$Quota\n      r25       file              no data  /$Extend/$ObjId\n      r26       file              no data  /$Extend/$Reparse\n    NTFS records         8 not in use, 0 unused, 0 unwritten, 0 extension, 4 without a name, 0 orphan names\n    NTFS not listed      0 refused, 0 not read, 0 with an $ATTRIBUTE_LIST, 0 unusable root, 0 past a bound\n    NTFS: deleted files not assessed\n";
     assert!(stdout.contains(block), "{stdout}");
-    assert!(stdout.contains("coverage     none"), "{stdout}");
-    assert!(stdout.contains("filesystems not analysed   1"), "{stdout}");
-    assert_eq!(output.status.code(), Some(3));
+    assert!(stdout.contains("coverage     incomplete"), "{stdout}");
+    assert!(stdout.contains("NTFS deleted not assessed  1"), "{stdout}");
+    assert_eq!(output.status.code(), Some(0));
 }
 
 #[test]

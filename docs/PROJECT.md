@@ -392,7 +392,7 @@ Against the phases of section 8:
 | 3 Evidence inspection | Done for MBR partition tables and the FAT family's identification |
 | 4 First recovery engine | Done for FAT12, FAT16, FAT32 and exFAT |
 | 5 Recovery laboratory | In part: deletion, two fragmentation arrangements, single-field corruption and known-good files are fixtures; filesystem-wide corruption and partial damage are not |
-| 6 Additional filesystems | In part: exFAT, FAT12 and FAT16 are read and recovered from; NTFS is the nearest |
+| 6 Additional filesystems | In part: exFAT, FAT12 and FAT16 are read and recovered from; on NTFS live files are listed and nothing is recovered yet |
 | 7 Specialized recovery | Not started |
 
 Against the development sequence the project began with:

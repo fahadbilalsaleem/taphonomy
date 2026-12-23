@@ -36,6 +36,7 @@ use taphonomy::fat32::{FatBootSector, RootLocation};
 use taphonomy::filesystem::Identification;
 use taphonomy::gpt::{self, HeaderUsed};
 use taphonomy::ntfs_boot::NtfsBootSector;
+use taphonomy::ntfs_list::{Item as NtfsItem, ListSummary, Size, TOO_DEEP};
 use taphonomy::ntfs_mft::MftSummary;
 use taphonomy::validation::{Outcome, Validation};
 
@@ -519,6 +520,8 @@ impl Sink for StdoutSink<'_> {
             }
             Event::NtfsBootSector(boot) => print_ntfs_boot_sector(self.out, boot),
             Event::NtfsMft(mft) => print_ntfs_mft(self.out, mft),
+            Event::NtfsEntry(item) => say!(self.out, "{}", ntfs_line(item)),
+            Event::NtfsListed(listed) => print_ntfs_listed(self.out, listed),
             Event::NtfsMftRefused(error) => {
                 say!(self.out, "    MFT REFUSED: {error}");
             }
@@ -1071,8 +1074,7 @@ fn heading_of(reached: Reached<'_>) -> String {
 ///
 /// `mismatched_type` is the partition's declared type where it disagrees
 /// with the filesystem observed, which a whole-image volume never has.
-/// Prints an NTFS volume's geometry and says that nothing inside it is read
-/// (`ADR-0032`).
+/// Prints an NTFS volume's geometry (`ADR-0032`).
 fn print_ntfs_boot_sector(out: &mut Report, boot: &NtfsBootSector) {
     say!(out, "    bytes per sector     {}", boot.bytes_per_sector);
     say!(out, "    sectors per cluster  {}", boot.sectors_per_cluster);
@@ -1084,8 +1086,82 @@ fn print_ntfs_boot_sector(out: &mut Report, boot: &NtfsBootSector) {
     say!(out, "    volume id            {:#018x}", boot.volume_serial);
 }
 
-/// Prints an NTFS volume's `$MFT`, which is read and checked, and says that
-/// no file is listed (`ADR-0033`).
+/// One line of an NTFS listing. The evidence's own text is last, so nothing
+/// after it can be imitated.
+fn ntfs_line(item: &NtfsItem<'_>) -> String {
+    let sized = |size| match size {
+        Some(Size::Bytes(bytes)) => format!("{bytes} bytes  "),
+        Some(Size::NoData) => "no data  ".to_string(),
+        Some(Size::Unknown) => "size unknown  ".to_string(),
+        None => String::new(),
+    };
+    let (record, kind, rest) = match *item {
+        NtfsItem::Name {
+            record,
+            directory,
+            size,
+            name,
+            place,
+        } => {
+            let kind = match (directory, place.is_ok()) {
+                (true, true) => "directory",
+                (false, true) => "file",
+                (true, false) => "orphan directory",
+                (false, false) => "orphan file",
+            };
+            let name = escaped_name(name);
+            let place = match place {
+                Ok(parents) => {
+                    let parents: String = parents
+                        .iter()
+                        .map(|c| format!("/{}", escaped_name(c)))
+                        .collect();
+                    format!("{parents}/{name}")
+                }
+                Err((why @ TOO_DEEP, _)) => format!("{why}  {name}"),
+                Err((why, parent)) => format!("parent r{parent} {why}  {name}"),
+            };
+            (record, kind, format!("{}{place}", sized(size)))
+        }
+        NtfsItem::Stream { record, size, name } => {
+            let rest = format!("{}{}", sized(Some(size)), escaped_name(name));
+            (record, "stream", rest)
+        }
+        NtfsItem::Counted { record, reason } => {
+            return format!("      r{record:<8} counted: {reason}");
+        }
+    };
+    format!("      r{record:<8} {kind:<16}  {rest}")
+}
+
+/// An NTFS volume's own counts, each reason with its number.
+fn print_ntfs_listed(out: &mut Report, listed: &ListSummary) {
+    say!(
+        out,
+        "    NTFS records         {} not in use, {} unused, {} unwritten, {} extension, {} without a name, {} orphan names",
+        listed.not_in_use,
+        listed.unused,
+        listed.unwritten,
+        listed.extension,
+        listed.nameless,
+        listed.orphans
+    );
+    say!(
+        out,
+        "    NTFS not listed      {} refused, {} not read, {} with an $ATTRIBUTE_LIST, {} unusable root, {} past a bound",
+        listed.refused,
+        listed.unreadable,
+        listed.attribute_list,
+        listed.root_unusable,
+        listed.not_visited
+    );
+    if let Some((bound, record)) = listed.stopped {
+        say!(out, "    NTFS: listing stopped at record {record}: {bound}");
+    }
+    say!(out, "    NTFS: deleted files not assessed");
+}
+
+/// Prints an NTFS volume's `$MFT`, which is read and checked (`ADR-0033`).
 fn print_ntfs_mft(out: &mut Report, mft: &MftSummary) {
     say!(
         out,
@@ -1105,10 +1181,6 @@ fn print_ntfs_mft(out: &mut Report, mft: &MftSummary) {
         "    MFT data bytes       {} (valid {})",
         mft.data_bytes,
         mft.valid_bytes
-    );
-    say!(
-        out,
-        "    NTFS: volume not analysed, the MFT is read, no file is listed"
     );
 }
 
@@ -1419,6 +1491,16 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     print_gap(out, "filesystems not analysed", counts.unsupported());
     print_gap(out, "boot sectors rejected", counts.boot_rejected());
     print_gap(out, "NTFS MFTs refused", counts.ntfs_mft_refused());
+    print_gap(
+        out,
+        "NTFS records not listed",
+        counts.ntfs_records_not_listed(),
+    );
+    print_gap(
+        out,
+        "NTFS deleted not assessed",
+        counts.ntfs_deleted_not_assessed(),
+    );
     print_gap(out, "root directories not read", counts.root_unread());
     print_gap(out, "free runs not decided", counts.not_decided());
     print_gap(
@@ -1799,6 +1881,54 @@ mod tests {
         cluster: u32::MAX,
         slot: 1_048_575,
     };
+
+    #[test]
+    fn ntfs_lines_end_with_the_evidence_text() {
+        let text = |t: &str| t.encode_utf16().collect::<Vec<u16>>();
+        let (name, parents) = (text("a b/"), [text("d")]);
+        let line = |directory, size, place| {
+            ntfs_line(&NtfsItem::Name {
+                record: 64,
+                directory,
+                size,
+                name: &name,
+                place,
+            })
+        };
+        assert_eq!(
+            line(false, Some(Size::Bytes(9)), Ok(&parents[..])),
+            "      r64       file              9 bytes  /d/a b\\u{002F}"
+        );
+        assert_eq!(
+            line(true, None, Ok(&[])),
+            "      r64       directory         /a b\\u{002F}"
+        );
+        assert_eq!(
+            line(false, Some(Size::NoData), Err(("not in use", 7))),
+            "      r64       orphan file       no data  parent r7 not in use  a b\\u{002F}"
+        );
+        assert_eq!(
+            line(true, None, Err((TOO_DEEP, 7))),
+            "      r64       orphan directory  deeper than the depth bound  a b\\u{002F}"
+        );
+        let stream = NtfsItem::Stream {
+            record: 9,
+            size: Size::Unknown,
+            name: &name,
+        };
+        assert_eq!(
+            ntfs_line(&stream),
+            "      r9        stream            size unknown  a b\\u{002F}"
+        );
+        let counted = NtfsItem::Counted {
+            record: 847,
+            reason: "has an $ATTRIBUTE_LIST",
+        };
+        assert_eq!(
+            ntfs_line(&counted),
+            "      r847      counted: has an $ATTRIBUTE_LIST"
+        );
+    }
 
     #[test]
     fn a_short_exfat_position_is_padded_to_the_column() {
