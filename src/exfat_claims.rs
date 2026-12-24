@@ -50,6 +50,14 @@ pub(crate) struct Key {
     value: u64,
 }
 
+impl Key {
+    /// A key ordered against every other made this way: an NTFS record's
+    /// change time or log sequence number (`ADR-0037`).
+    pub(crate) const fn plain(value: u64) -> Self {
+        Self { offset: 0, value }
+    }
+}
+
 /// A time as a set stores it (sections 7.4.5, 7.4.6 and 7.4.8 to 7.4.10),
 /// as a key, where it can be compared.
 ///

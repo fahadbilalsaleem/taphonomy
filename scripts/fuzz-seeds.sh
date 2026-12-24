@@ -40,7 +40,7 @@ set -euo pipefail
 
 [ $# -ge 2 ] && [ $# -le 4 ] || { echo "usage: fuzz-seeds.sh FIXTURES OUT [MADE [NTFS]]" >&2; exit 2; }
 fx=$1; out=$2; made=${3:-}; ntfs=${4:-}
-NTFS_MFT_SECTORS=200
+NTFS_MFT_SECTORS=248 # 124 records: the most whole 4 KiB that fit the limit
 max_sectors=262144
 here=$(cd "$(dirname "$0")" && pwd)
 seed_py=$here/experiments/exp-0012-seed.py

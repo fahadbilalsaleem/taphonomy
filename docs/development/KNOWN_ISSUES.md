@@ -388,9 +388,11 @@ crash; absence of a crash is not evidence that none exists.
 
 What remains uncovered:
 
-* GPT has no target, because the crate does not analyse it. NTFS has one,
-  `ntfs_mft` (`ADR-0033`), reaching the boot sector, `$MFT`, records,
-  attributes, run lists and the listing (`ADR-0034`, `ADR-0035`). CI's replay
+* GPT has no target of its own; `analyse_image` reaches it (`ADR-0025`) from
+  one seed, `gpt-protective.img`, and by mutation. NTFS has one, `ntfs_mft`
+  (`ADR-0033`), reaching the boot sector, `$MFT`, records, attributes, run
+  lists, the listing (`ADR-0034`, `ADR-0035`) and the recovery of deleted
+  streams (`ADR-0037`). CI's replay
   (`.github/workflows/ci.yml`) runs it over one `mkntfs` volume
   (`fixtures/partition/ntfs-mbr.img`), which holds only the system files,
   and the committed regression inputs; no seed from NIST's images is
@@ -595,24 +597,47 @@ Recorded in `ADR-0014` Appendix E and `ADR-0022` section 11.
 
 ---
 
-## NTFS: files are listed, deleted files are not assessed
+## NTFS: what deleted-file recovery does not reach
 
 An NTFS volume's live files, directories and named data streams are
-listed from its `$MFT` records (`ADR-0034`), and the deleted ones from the
-records that are not in use (`ADR-0035`). Every listed volume counts
-one gap, `NTFS deleted not assessed`, whatever its records hold, and
-nothing is recovered or extracted from the volume.
+listed from its `$MFT` records (`ADR-0034`), the deleted ones from the
+records that are not in use (`ADR-0035`), and their content is recovered
+where its clusters are free and no later deleted file claims them
+(`ADR-0037`). Every listed volume counts the gap `NTFS reused records`,
+whatever its records hold.
 
+* A file overwritten by a later one whose own record has since been used
+  again is recovered with the later file's bytes: the cluster is free and
+  nothing in the `$MFT` names the later file. NIST's `dfr-08` holds one.
+  This is why the level is `UNVERIFIED`. `$LogFile` is not read.
+* Where the log sequence number is 0, as ntfs-3g leaves it, the change
+  time decides alone, and a clock set back between two files can give the
+  older one the later one's clusters.
+* A freed record or run list that cannot be read may hide a rival; the
+  report counts such records.
+* A stream whose clusters hold only zeros is refused with `--recover`, since
+  a trimmed drive returns zeros for freed clusters. A file that was written
+  with nothing but zeros is refused with them, and a file of which only some
+  clusters were trimmed is recovered with zeros in their place.
+* A compressed non-resident stream, an encrypted stream, a record with an
+  `$ATTRIBUTE_LIST` and a volume of more than 4294967295 clusters are not
+  assessed. Without a usable `$Bitmap` only values inside their records
+  are recovered.
+* An unnamed stream with a hole, or a valid length short of its data size,
+  in a record that holds a `$REPARSE_POINT` is not assessed: Windows' system
+  compression, deduplication and files kept online leave that shape and hold
+  the content elsewhere. A file whose hole or unwritten end is its own is
+  left out with them.
 * No `$ATTRIBUTE_LIST` is followed. What the base record holds is listed,
   and the record is counted under `NTFS records not listed`: names,
   streams or the size may lie in other records.
 * No directory index is read. A path is built from each name's parent
   reference; a name whose path cannot be built is printed as an orphan
   with the reason.
-* No time is printed and no file content is read.
-* A deleted file's line shows what its record holds, not that its content
-  can be read back. A record used again is gone from the listing, and a
-  removed hard link or stream of a live file is not listed.
+* No time is printed, and no live file's content is read.
+* A deleted file's listing line shows what its record holds; the `content`
+  line says whether it is recovered. A record used again is gone from the
+  listing, and a removed hard link or stream of a live file is not listed.
 * A deleted file's folders are named as they are now: a folder renamed or
   moved after the deletion gives the file the folder's present name.
 * A freed parent is accepted only at the sequence that one freeing leaves.
@@ -634,8 +659,8 @@ a boot record and also lists one or more used entries, the run fails
 closed: it reports the sector as ambiguous, analyses nothing, and
 reports `coverage none`. That case is not measured on any public image.
 
-An NTFS volume at sector 0 is read and listed as one in a partition is
-(`ADR-0032`, `ADR-0033`, `ADR-0034`). A FAT12 or FAT16 volume there is
+An NTFS volume at sector 0 is read as one in a partition is, its deleted
+files listed and assessed (`ADR-0032` to `ADR-0035`, `ADR-0037`). A FAT12 or FAT16 volume there is
 read as one in a partition is, its deleted files assessed (`ADR-0028`).
 
 Where sector 0 lists no partition and carries a sign of a boot record

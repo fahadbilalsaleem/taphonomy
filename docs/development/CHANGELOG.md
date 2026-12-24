@@ -20,22 +20,35 @@ history.
   replayed in CI, and `scripts/experiments/carve-score.py` judges what was
   written against an image's published truth.
 
+- Deleted NTFS files and named streams are recovered (`ADR-0037`). A value
+  still inside its record is recovered; a larger one is recovered where
+  `$Bitmap` calls every cluster of it free and no other deleted record with
+  a claim on one of them changed later or cannot be ordered. Each is
+  `UNVERIFIED`; `--recover` reads it and `--output` writes it, under a name
+  made of numbers. One whose clusters hold only zeros, as a trimmed drive
+  returns them, is refused before a file is opened. Compressed and encrypted
+  streams and records with an `$ATTRIBUTE_LIST` are not assessed, nor, in a
+  record with a `$REPARSE_POINT`, is an unnamed stream that is not all
+  stored. The gap `NTFS deleted not assessed` counts the streams not
+  assessed, and every listed volume has the gap `NTFS reused records`: a
+  record used again leaves no trace of its file.
+  `scripts/experiments/ntfs-recover-check.py` judges every written file
+  against a truth table or The Sleuth Kit's `icat`.
+
 - An NTFS volume's deleted files are listed from its `$MFT` records that
   are not in use, each line marked `deleted`, with names, size and named
-  streams (`ADR-0035`). Their content is not read or judged, so the volume
-  keeps the gap `NTFS deleted not assessed`. A deleted file's folders are
-  named as they are now. A record that is not in use is now parsed, so one
-  that does not parse or holds an `$ATTRIBUTE_LIST` is counted in
-  `NTFS records not listed`. `scripts/experiments/ntfs-list-check.py`
-  compares the deleted records with The Sleuth Kit's `istat` and `ils`, and
-  scores their paths against a truth table.
+  streams (`ADR-0035`). A deleted file's folders are named as they are now.
+  A record that is not in use is now parsed, so one that does not parse or
+  holds an `$ATTRIBUTE_LIST` is counted in `NTFS records not listed`.
+  `scripts/experiments/ntfs-list-check.py` compares the deleted records with
+  The Sleuth Kit's `istat` and `ils`, and scores their paths against a truth
+  table.
 
 - An NTFS volume's live files, directories and named data streams are
   listed from its `$MFT` records, with paths built from parent references
-  (`ADR-0034`). The volume is counted as analysed and keeps one gap,
-  `NTFS deleted not assessed`; records refused, not read, holding an
-  `$ATTRIBUTE_LIST` or past a bound, and an unusable root, are counted as
-  `NTFS records not listed`. An image whose only volume is NTFS now reports
+  (`ADR-0034`). The volume is counted as analysed; records refused, not
+  read, holding an `$ATTRIBUTE_LIST` or past a bound, and an unusable root,
+  are counted as `NTFS records not listed`. An image whose only volume is NTFS now reports
   `coverage incomplete` and exits 0 where it reported `none` and exited 3.
   `scripts/experiments/ntfs-list-check.py` compares the listing with The
   Sleuth Kit's `fls`.

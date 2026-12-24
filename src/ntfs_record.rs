@@ -172,6 +172,9 @@ impl fmt::Display for AttributeError {
 /// A record's header fields.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RecordHeader {
+    /// The `$LogFile` sequence number of the record's last logged change;
+    /// ntfs-3g leaves it 0.
+    pub lsn: u64,
     pub sequence: u16,
     pub link_count: u16,
     pub flags: u16,
@@ -279,6 +282,7 @@ impl MftRecord {
 
         let base = le_u64(&bytes, 0x20);
         let header = RecordHeader {
+            lsn: le_u64(&bytes, 8),
             sequence: le_u16(&bytes, 0x10),
             link_count: le_u16(&bytes, 0x12),
             flags: le_u16(&bytes, 0x16),

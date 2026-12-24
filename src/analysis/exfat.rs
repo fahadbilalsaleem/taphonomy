@@ -1180,6 +1180,7 @@ mod tests {
                 boot_tests::extent(),
                 None,
                 search,
+                0,
                 NOT_RECOVERING,
                 &mut counts,
                 &mut transcript,

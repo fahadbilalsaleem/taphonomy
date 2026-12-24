@@ -2,10 +2,12 @@
 
 [![CI](https://github.com/fahadbilalsaleem/taphonomy/actions/workflows/ci.yml/badge.svg)](https://github.com/fahadbilalsaleem/taphonomy/actions/workflows/ci.yml)
 
-Taphonomy recovers deleted files from FAT32 and exFAT disk images, and from
-FAT32 ones also files whose directories were lost to a quick format. It
-opens evidence read-only, reports what it could not analyse, and refuses a
-recovery it cannot support rather than guessing. It is written in Rust.
+Taphonomy recovers deleted files from FAT12, FAT16, FAT32, exFAT and NTFS
+disk images. From FAT ones it also recovers files whose directories were lost
+to a quick format, and from any image it can find JPEG photos by their content
+alone. It opens evidence read-only, reports what it could not analyse, and
+refuses a recovery it cannot support rather than guessing. It is written in
+Rust.
 
 Every behaviour below is recorded in a decision record and measured in an
 experiment record in this repository. Where a claim rests on a measurement,
@@ -38,6 +40,12 @@ the measurement is linked.
   labelled `UNVERIFIED`: its extent is read from surviving metadata, and
   no validator checks the data
   ([ADR-0022](docs/decisions/ADR-0022-m15-exfat-recovery-decisions.md)).
+* Lists an NTFS volume's files, directories and named data streams, live and
+  deleted, from its `$MFT`, and recovers a deleted one, in one piece or many,
+  where every cluster is free, no other deleted file that names one of them
+  changed later, and what they hold is not zeros only, as a drive that has
+  trimmed them returns. Each is labelled `UNVERIFIED`
+  ([ADR-0037](docs/decisions/ADR-0037-ntfs-deleted-recovery.md)).
 * Finds directories that nothing names, such as the tree a quick format
   leaves behind, and offers the files they list for recovery
   ([ADR-0017](docs/decisions/ADR-0017-m12-orphaned-directory-decisions.md),
@@ -94,6 +102,15 @@ ground truth: 687 sets decided, 687 agreeing, 630 recovered, 630 right
 ([ADR-0022](docs/decisions/ADR-0022-m15-exfat-recovery-decisions.md)
 Appendix F). On EXP-0009's two images every recovered file equals, byte
 for byte, what the generator wrote (`tests/exfat_analysis.rs`).
+
+For NTFS, `scripts/experiments/ntfs-recover-check.py` judges every file
+Taphonomy writes. On NIST's 24 NTFS images it wrote 677 files, each equal to
+what The Sleuth Kit's `icat` reads for the same record, and on 27 volumes
+written through ntfs-3g 1046, each equal to what their generator deleted.
+NIST tags every block with the file it belongs to: by those tags one of the
+677, on `dfr-08`, holds another file's bytes, the case the limitations below
+describe ([ADR-0037](docs/decisions/ADR-0037-ntfs-deleted-recovery.md)
+Appendix A).
 
 ## Quick start
 
@@ -168,15 +185,17 @@ about the evidence and also exits 0.
 
 Taphonomy is early, and deliberately narrow.
 
-* FAT12, FAT16, FAT32 and exFAT are analysed and recovered from. On NTFS
-  the files, directories and named data streams are listed from the `$MFT`,
-  live (`ADR-0034`) and deleted (`ADR-0035`); deleted files are not
-  assessed, so `coverage` is never `complete`, and nothing is recovered from
-  the volume. TexFAT is identified and reported as unsupported.
+* FAT12, FAT16, FAT32, exFAT and NTFS are analysed and recovered from. On
+  NTFS the files, directories and named data streams are listed from the
+  `$MFT`, live (`ADR-0034`) and deleted (`ADR-0035`), and deleted ones are
+  recovered (`ADR-0037`), except compressed or encrypted streams and records
+  with an `$ATTRIBUTE_LIST`. A record used again leaves no trace, so an NTFS
+  volume's `coverage` is never `complete`. TexFAT is identified and reported
+  as unsupported.
 * It reads disk images, not physical devices, and only MBR and GPT
   partition tables with 512-byte sectors. A volume with no partition table
-  is read when sector 0 is a FAT12, FAT16, FAT32 or exFAT boot record that
-  lists no partition, as util-linux's libblkid decides; a sector 0 that is
+  is read when sector 0 is a FAT12, FAT16, FAT32, exFAT or NTFS boot record
+  that lists no partition, as util-linux's libblkid decides; a sector 0 that is
   neither a table nor a boot record, or is both, is not analysed, nor is one that
   lists no partition but carries a sign of a boot record no filesystem
   identifies, which may be a damaged volume (`ADR-0027`). A GPT with
@@ -196,6 +215,9 @@ Taphonomy is early, and deliberately narrow.
   metadata can pass every check while the clusters hold stale data that
   is not zeros. Such data is recovered as if it were the file's; every
   exFAT recovery carries a caveat saying so.
+* An NTFS recovery cannot see a file written over the deleted one if that
+  file's own record has since been used again; every NTFS recovery carries a
+  caveat saying so.
 * A deleted FAT32 directory is read from its first cluster only; a
   listing that may continue past it is reported as a gap.
 * A directory nothing names is found only while its first cluster still
@@ -245,10 +267,13 @@ research in [RESEARCH_LOG.md](docs/development/RESEARCH_LOG.md); changes in
 
 Not yet implemented, in this order:
 
-1. Long file names.
+1. The deleted NTFS files left out today: compressed ones, and those spread
+   over several `$MFT` records.
+2. Progressive JPEG photos, and PNG images, by their content.
+3. Long file names on FAT.
 
-It will get its own decision record, with the measurements it must meet,
-before any code.
+Each gets its own decision record, with the measurements it must meet,
+before it is released.
 
 ## Contributing
 

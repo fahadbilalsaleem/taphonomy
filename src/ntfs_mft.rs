@@ -357,38 +357,68 @@ impl Mft {
                 why: "is past the valid data",
             });
         }
-        let in_hole = || E::Unwritten {
-            number,
-            why: "is in a sparse run",
-        };
-
         let mut bytes = vec![0u8; usize::try_from(self.record_bytes).map_err(|_| E::Offset)?];
-        let mut done = 0usize;
-        while done < bytes.len() {
-            let position = start + done as u64;
-            let (vcn, within) = (position / self.cluster_bytes, position % self.cluster_bytes);
-            // Runs cover the clusters from 0 without a gap, in order.
-            let index = self.runs.partition_point(|run| run.vcn + run.length <= vcn);
-            let run = self.runs.get(index).ok_or_else(in_hole)?;
-            let lcn = run.lcn.ok_or_else(in_hole)?;
-            let left = (run.vcn + run.length - vcn)
-                .checked_mul(self.cluster_bytes)
-                .ok_or(E::Offset)?
-                - within;
-            let piece =
-                usize::try_from(left).map_or(bytes.len() - done, |l| l.min(bytes.len() - done));
-            let source = (lcn + (vcn - run.vcn))
-                .checked_mul(self.cluster_bytes)
-                .and_then(|offset| offset.checked_add(within))
-                .and_then(|offset| offset.checked_add(self.volume_start))
-                .ok_or(E::Offset)?;
-            reader
-                .read_exact_at(source, &mut bytes[done..done + piece])
-                .map_err(E::Unreadable)?;
-            done += piece;
-        }
+        read_runs(
+            reader,
+            &self.runs,
+            self.volume_start,
+            self.cluster_bytes,
+            start,
+            &mut bytes,
+        )
+        .map_err(|e| match e {
+            RunsReadError::Hole => E::Unwritten {
+                number,
+                why: "is in a sparse run",
+            },
+            RunsReadError::Offset => E::Offset,
+            RunsReadError::Unreadable(e) => E::Unreadable(e),
+        })?;
         MftRecord::parse(number, bytes).map_err(E::Record)
     }
+}
+
+pub(crate) enum RunsReadError {
+    /// The position is in a sparse run or past the last one.
+    Hole,
+    Offset,
+    Unreadable(Error),
+}
+
+/// Fills `bytes` from `position` of the stream that `runs` maps, which cover
+/// its clusters from 0 without a gap, in order.
+pub(crate) fn read_runs<R: EvidenceReader>(
+    reader: &mut R,
+    runs: &[DataRun],
+    volume_start: u64,
+    cluster_bytes: u64,
+    position: u64,
+    bytes: &mut [u8],
+) -> Result<(), RunsReadError> {
+    use RunsReadError as E;
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let at = position.checked_add(done as u64).ok_or(E::Offset)?;
+        let (vcn, within) = (at / cluster_bytes, at % cluster_bytes);
+        let index = runs.partition_point(|run| run.vcn + run.length <= vcn);
+        let run = runs.get(index).ok_or(E::Hole)?;
+        let lcn = run.lcn.ok_or(E::Hole)?;
+        let left = (run.vcn + run.length - vcn)
+            .checked_mul(cluster_bytes)
+            .ok_or(E::Offset)?
+            - within;
+        let piece = usize::try_from(left).map_or(bytes.len() - done, |l| l.min(bytes.len() - done));
+        let source = (lcn + (vcn - run.vcn))
+            .checked_mul(cluster_bytes)
+            .and_then(|offset| offset.checked_add(within))
+            .and_then(|offset| offset.checked_add(volume_start))
+            .ok_or(E::Offset)?;
+        reader
+            .read_exact_at(source, &mut bytes[done..done + piece])
+            .map_err(E::Unreadable)?;
+        done += piece;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

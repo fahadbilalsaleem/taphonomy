@@ -40,6 +40,7 @@ use taphonomy::jpeg::{Fault, Stop};
 use taphonomy::ntfs_boot::NtfsBootSector;
 use taphonomy::ntfs_list::{Item as NtfsItem, ListSummary, Size, TOO_DEEP};
 use taphonomy::ntfs_mft::MftSummary;
+use taphonomy::ntfs_recovery::{Decision, Source, Verdict};
 use taphonomy::validation::{Outcome, Validation};
 
 /// One line of usage, printed on any argument error.
@@ -655,6 +656,17 @@ impl Sink for StdoutSink<'_> {
             Event::NtfsMft(mft) => print_ntfs_mft(self.out, mft),
             Event::NtfsEntry(item) => say!(self.out, "{}", ntfs_line(item)),
             Event::NtfsListed(listed) => print_ntfs_listed(self.out, listed),
+            Event::NtfsContent(decision) => say!(self.out, "{}", ntfs_content_line(decision)),
+            Event::NtfsExtracted {
+                extraction,
+                validation,
+                readback_matches,
+            } => print_extraction(self.out, extraction, validation, readback_matches),
+            Event::NtfsNotExtracted(error) => print_not_extracted(self.out, error),
+            Event::NtfsClaimsUnread(records) => say!(
+                self.out,
+                "    NTFS claims          not all read from {records} records"
+            ),
             Event::NtfsMftRefused(error) => {
                 say!(self.out, "    MFT REFUSED: {error}");
             }
@@ -1271,8 +1283,36 @@ fn ntfs_line(item: &NtfsItem<'_>) -> String {
         NtfsItem::Counted { record, reason } => {
             return format!("      r{record:<8} counted: {reason}");
         }
+        // Consumed by the analysis, never recorded.
+        NtfsItem::Freed { .. } => return String::new(),
     };
     format!("      r{record:<8} {mark}{kind:<16}  {rest}")
+}
+
+/// What was decided for one deleted stream. No byte of evidence is in it.
+fn ntfs_content_line(decision: &Decision) -> String {
+    let attribute = decision
+        .attribute
+        .map_or_else(|| "-".to_string(), |id| format!("a{id}"));
+    let verdict = match &decision.verdict {
+        Verdict::Recover(Source::Resident(value)) => {
+            format!("recoverable, {} bytes, resident", value.len())
+        }
+        Verdict::Recover(Source::Runs { runs, data, .. }) => {
+            let stored = runs.iter().filter(|run| run.lcn.is_some());
+            let clusters: u64 = stored.clone().map(|run| run.length).sum();
+            format!(
+                "recoverable, {data} bytes, {clusters} clusters in {} runs, every cluster free",
+                stored.count()
+            )
+        }
+        Verdict::Refused(why) => format!("REFUSED: {why}"),
+        Verdict::NotAssessed(why) => format!("NOT ASSESSED: {why}"),
+    };
+    format!(
+        "      r{:<8} content {attribute}  {verdict}",
+        decision.record
+    )
 }
 
 /// An NTFS volume's own counts, each reason with its number.
@@ -1301,7 +1341,7 @@ fn print_ntfs_listed(out: &mut Report, listed: &ListSummary) {
     }
     say!(
         out,
-        "    NTFS: deleted files listed, not assessed; a deleted file's folders are named as they are now"
+        "    NTFS: deleted files listed; a deleted file's folders are named as they are now"
     );
 }
 
@@ -1645,11 +1685,10 @@ fn print_summary(
         "NTFS records not listed",
         counts.ntfs_records_not_listed(),
     );
-    print_gap(
-        out,
-        "NTFS deleted not assessed",
-        counts.ntfs_deleted_not_assessed(),
-    );
+    print_gap(out, "NTFS reused records", counts.ntfs_reused_records());
+    print_gap(out, "NTFS deleted not assessed", counts.ntfs_not_assessed());
+    print_gap(out, "NTFS not extracted", counts.ntfs_not_extracted());
+    print_gap(out, "NTFS not delivered", counts.ntfs_not_delivered());
     print_gap(out, "root directories not read", counts.root_unread());
     print_gap(out, "free runs not decided", counts.not_decided());
     print_gap(
@@ -1724,9 +1763,13 @@ fn print_summary(
     // would present one fact about the invocation as two findings. Summed
     // over both filesystems (`ADR-0022` section 11).
     if options.reference.is_some() {
-        let matched = counts.matched() + counts.exfat_matched() + carved.map_or(0, |c| c.matched);
+        let matched = counts.matched()
+            + counts.exfat_matched()
+            + counts.ntfs_matched()
+            + carved.map_or(0, |c| c.matched);
         let differed = counts.differed(options)
             + counts.exfat_differed(options)
+            + counts.ntfs_differed(options)
             + carved.map_or(0, |c| c.differed);
         say!(out, "compared     {matched} matched, {differed} differed");
     }
@@ -1740,22 +1783,22 @@ fn print_summary(
     let mut unrecovered = Vec::new();
     push_part(
         &mut unrecovered,
-        counts.refused() + counts.exfat_refused(),
+        counts.refused() + counts.exfat_refused() + counts.ntfs_refused(),
         "refused",
     );
     push_part(
         &mut unrecovered,
-        counts.not_read(options) + counts.exfat_passed(),
+        counts.not_read(options) + counts.exfat_passed() + counts.ntfs_passed(),
         "not read",
     );
     push_part(
         &mut unrecovered,
-        counts.not_assessed() + counts.exfat_not_assessed(),
+        counts.not_assessed() + counts.exfat_not_assessed() + counts.ntfs_not_assessed(),
         "not assessed",
     );
     push_part(
         &mut unrecovered,
-        counts.not_extracted() + counts.exfat_not_extracted(),
+        counts.not_extracted() + counts.exfat_not_extracted() + counts.ntfs_not_extracted(),
         "not extracted",
     );
     push_part(
@@ -1793,7 +1836,11 @@ fn artifacts_by_level(counts: &RunCounts, options: Options<'_>, photos: usize) -
             counts.artifacts(options) + photos,
             Confidence::of_inferred_run(),
         ),
-        (counts.exfat_artifacts(), Confidence::of_metadata_extent()),
+        // exFAT's and NTFS's extents are both read from metadata.
+        (
+            counts.exfat_artifacts() + counts.ntfs_artifacts(),
+            Confidence::of_metadata_extent(),
+        ),
     ];
     let parts: Vec<String> = levels
         .iter()
@@ -1851,8 +1898,9 @@ fn print_caveats(
 ) {
     let fat32 = counts.free_runs() > 0;
     let exfat = counts.exfat_recoverable() + counts.exfat_passed() > 0;
+    let ntfs = counts.ntfs_artifacts() + counts.ntfs_passed() > 0;
     let carved_match = carved.map_or(0, |c| c.matched);
-    if !fat32 && !exfat && carved_match == 0 {
+    if !fat32 && !exfat && !ntfs && carved_match == 0 {
         return;
     }
 
@@ -1871,7 +1919,7 @@ fn print_caveats(
     // supplied, and where the content is not distinctive that is weaker
     // evidence than it reads as. Nothing in it is FAT32's, so a match on
     // either filesystem prints it.
-    if counts.matched() + counts.exfat_matched() + carved_match > 0 {
+    if counts.matched() + counts.exfat_matched() + counts.ntfs_matched() + carved_match > 0 {
         say!(out);
         say!(out, "A match establishes that these bytes are the");
         say!(out, "reference's, byte for byte. Where content is not");
@@ -1900,12 +1948,20 @@ fn print_caveats(
         }
     }
 
+    // ADR-0037 section 6.
+    if ntfs {
+        say!(out);
+        for line in NTFS_CAVEAT {
+            say!(out, "{line}");
+        }
+    }
+
     // Attached to the paragraph above rather than set apart: each is one
     // line about the invocation, not a caveat of its own.
     if !options.recover && carved.is_none() {
         say!(out, "No content read. Pass --recover to read it.");
     } else if !options.recover {
-        if fat32 || exfat {
+        if fat32 || exfat || ntfs {
             say!(out, "No deleted entry's content read by --recover.");
         }
     } else if options.reference.is_none() {
@@ -1922,6 +1978,15 @@ const EXFAT_CAVEAT: [&str; 5] = [
     "and its clusters unclaimed, not that the data is",
     "this file's: data can be stale, or never",
     "written, while all of its metadata is intact.",
+];
+
+/// The caveat printed where any deleted NTFS stream was recovered or passed.
+const NTFS_CAVEAT: [&str; 5] = [
+    "A deleted NTFS file's clusters are free and no",
+    "later deleted file claims them. A file written",
+    "over them whose record has since been used again",
+    "leaves no trace, so the data may not be this",
+    "file's.",
 ];
 
 /// A name the parser could render, or a marker that it could not.
@@ -2291,6 +2356,58 @@ mod tests {
                  600 bytes valid, the rest written as zeros"
             )
         );
+    }
+
+    #[test]
+    fn an_ntfs_content_line_states_the_verdict_and_no_evidence() {
+        let line = |attribute, verdict| {
+            ntfs_content_line(&Decision {
+                record: 73,
+                sequence: 2,
+                attribute,
+                verdict,
+            })
+        };
+        let runs = |lcn| taphonomy::ntfs_runs::DataRun {
+            vcn: 0,
+            length: 2,
+            lcn,
+        };
+        assert_eq!(
+            line(Some(2), Verdict::Recover(Source::Resident(vec![7; 3]))),
+            "      r73       content a2  recoverable, 3 bytes, resident"
+        );
+        let stored = Source::Runs {
+            runs: vec![runs(Some(9)), runs(None), runs(Some(20))],
+            data: 100,
+            valid: 100,
+        };
+        assert_eq!(
+            line(Some(2), Verdict::Recover(stored)),
+            "      r73       content a2  recoverable, 100 bytes, 4 clusters in 2 runs, \
+             every cluster free"
+        );
+        assert_eq!(
+            line(
+                Some(2),
+                Verdict::Refused(taphonomy::ntfs_recovery::Refusal::InUse { used: 2, of: 9 })
+            ),
+            "      r73       content a2  REFUSED: 2 of its 9 clusters are in use"
+        );
+        assert_eq!(
+            line(
+                None,
+                Verdict::NotAssessed(taphonomy::ntfs_recovery::Unassessed::AttributeList)
+            ),
+            "      r73       content -  NOT ASSESSED: has an $ATTRIBUTE_LIST"
+        );
+    }
+
+    #[test]
+    fn the_ntfs_caveat_fits_fifty_columns() {
+        for line in NTFS_CAVEAT {
+            assert!(line.chars().count() <= 50, "{line}");
+        }
     }
 
     /// The exFAT caveat keeps to the width the FAT32 paragraphs keep to,

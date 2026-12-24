@@ -46,8 +46,9 @@ use crate::filesystem::{
 use crate::gpt::{self, ARRAY_BOUND, Entry as GptEntry, HeaderUsed, NotAnalysed as GptNotAnalysed};
 use crate::hash::Sha256Digest;
 use crate::ntfs_boot::{self, NtfsBootError, NtfsBootSector};
-use crate::ntfs_list::{self, Item as NtfsItem, ListLimits, ListSummary};
+use crate::ntfs_list::{Item as NtfsItem, ListSummary};
 use crate::ntfs_mft::{Mft, MftLimits, MftOpenError, MftSummary};
+use crate::ntfs_recovery::{Decision, ExtractError as NtfsExtractError};
 use crate::partition::{
     Anomaly, BootRecordSign, MbrPartition, ParseError, PartitionTable, SECTOR_SIZE, SectorZero,
     classify_sector_zero, parse_mbr,
@@ -55,6 +56,7 @@ use crate::partition::{
 use crate::validation::{Outcome, Validation, validate};
 
 pub mod exfat;
+mod ntfs;
 
 use exfat::{ExFatNotRead, ExFatPhaseTwoStopped, ExFatReached};
 
@@ -255,6 +257,24 @@ pub enum Event<'a> {
 
     /// An NTFS volume's listing ended.
     NtfsListed(&'a ListSummary),
+
+    /// What was decided for one deleted stream, after its record's lines
+    /// (`ADR-0037`).
+    NtfsContent(&'a Decision),
+
+    /// A recovered stream was read, and written where that was asked.
+    NtfsExtracted {
+        extraction: &'a Extraction,
+        validation: Validation,
+        readback_matches: Option<bool>,
+    },
+
+    /// A recovered stream could not be extracted.
+    NtfsNotExtracted(&'a NtfsExtractError),
+
+    /// Records of an NTFS volume some claim of which may not have been read,
+    /// so a rival may be unseen. Recorded only where above zero.
+    NtfsClaimsUnread(u64),
 
     /// An NTFS volume's `$MFT` was refused: the structure is damaged or not
     /// followed, which is not the same finding as an unsupported volume.
@@ -618,8 +638,30 @@ pub struct RunCounts {
     /// a bound, and an unusable record 5 (`ADR-0034`).
     ntfs_records_not_listed: usize,
 
-    /// An NTFS volume listed: its deleted files are not assessed.
-    ntfs_deleted_not_assessed: usize,
+    /// An NTFS volume listed: a record used again leaves no trace of the
+    /// file it held (`ADR-0037` Decision F).
+    ntfs_reused_records: usize,
+
+    /// A deleted NTFS stream not judged.
+    ntfs_not_assessed: usize,
+
+    /// A deleted NTFS stream judged and refused.
+    ntfs_refused: usize,
+
+    /// A deleted NTFS stream that passed, its content not read.
+    ntfs_passed: usize,
+
+    /// A deleted NTFS stream that passed and was to be extracted.
+    ntfs_recoverable: usize,
+
+    /// An NTFS extraction that failed.
+    ntfs_not_extracted: usize,
+
+    /// An NTFS artifact read and not handed to the operator.
+    ntfs_not_delivered: usize,
+
+    /// An NTFS extraction whose digest equalled the operator's reference.
+    ntfs_matched: usize,
 
     /// A FAT12, FAT16, FAT32 or exFAT volume whose root directory could not
     /// be enumerated.
@@ -832,9 +874,54 @@ impl RunCounts {
         self.ntfs_records_not_listed
     }
 
-    /// NTFS volumes listed, whose deleted files are not assessed.
-    pub const fn ntfs_deleted_not_assessed(&self) -> usize {
-        self.ntfs_deleted_not_assessed
+    /// NTFS volumes listed, each with files a reused record no longer shows.
+    pub const fn ntfs_reused_records(&self) -> usize {
+        self.ntfs_reused_records
+    }
+
+    /// Deleted NTFS streams not judged.
+    pub const fn ntfs_not_assessed(&self) -> usize {
+        self.ntfs_not_assessed
+    }
+
+    /// Deleted NTFS streams refused.
+    pub const fn ntfs_refused(&self) -> usize {
+        self.ntfs_refused
+    }
+
+    /// Deleted NTFS streams that passed, their content not read.
+    pub const fn ntfs_passed(&self) -> usize {
+        self.ntfs_passed
+    }
+
+    /// NTFS extractions that failed.
+    pub const fn ntfs_not_extracted(&self) -> usize {
+        self.ntfs_not_extracted
+    }
+
+    /// NTFS artifacts read and not handed to the operator.
+    pub const fn ntfs_not_delivered(&self) -> usize {
+        self.ntfs_not_delivered
+    }
+
+    /// NTFS extractions whose digest equalled the operator's reference.
+    pub const fn ntfs_matched(&self) -> usize {
+        self.ntfs_matched
+    }
+
+    /// NTFS artifacts produced, each `UNVERIFIED` (`ADR-0037` Decision G).
+    pub const fn ntfs_artifacts(&self) -> usize {
+        self.ntfs_recoverable
+            .saturating_sub(self.ntfs_not_extracted)
+    }
+
+    /// NTFS extractions compared against a reference that did not equal it.
+    pub const fn ntfs_differed(&self, options: Options<'_>) -> usize {
+        if options.reference.is_some() {
+            self.ntfs_artifacts().saturating_sub(self.ntfs_matched)
+        } else {
+            0
+        }
     }
 
     /// A FAT32 or exFAT volume whose root directory could not be enumerated.
@@ -1062,7 +1149,10 @@ impl RunCounts {
             + self.boot_rejected
             + self.ntfs_mft_refused
             + self.ntfs_records_not_listed
-            + self.ntfs_deleted_not_assessed
+            + self.ntfs_reused_records
+            + self.ntfs_not_assessed
+            + self.ntfs_not_extracted
+            + self.ntfs_not_delivered
             + self.root_unread
             + self.not_decided
             + self.not_assessed
@@ -1250,6 +1340,7 @@ pub fn run<R: EvidenceReader>(
                                     extent,
                                     Some(p.partition_type),
                                     p.partition_type == EXFAT_OR_NTFS_TYPE,
+                                    image_sectors,
                                     options,
                                     &mut counts,
                                     sink,
@@ -1317,6 +1408,7 @@ fn report_partition<R: EvidenceReader>(
     extent: VolumeExtent,
     declared_type: Option<u8>,
     exfat_backup_search: bool,
+    image_sectors: u64,
     options: Options<'_>,
     counts: &mut RunCounts,
     sink: &mut dyn Sink,
@@ -1363,6 +1455,7 @@ fn report_partition<R: EvidenceReader>(
         extent,
         number,
         partition: Some(number),
+        image_sectors,
     };
     report_volume(evidence, &vbr, &id, site, options, counts, sink);
 }
@@ -1408,6 +1501,7 @@ fn report_gpt<R: EvidenceReader>(
                     },
                     None,
                     entry.is_basic_data(),
+                    image_sectors,
                     options,
                     counts,
                     sink,
@@ -1432,6 +1526,10 @@ struct Site {
     /// none: a failure to read it is [`Event::WholeImageUnread`], not a
     /// partition event.
     partition: Option<u16>,
+
+    /// The whole image's size in sectors, whatever the extent claims: it
+    /// bounds what recovery may write.
+    image_sectors: u64,
 }
 
 /// The extent of a volume that is the whole image.
@@ -1458,6 +1556,7 @@ fn report_whole_image<R: EvidenceReader>(
         extent: whole_image_extent(image_sectors),
         number: 0,
         partition: None,
+        image_sectors,
     };
     report_volume(evidence, sector, &id, site, options, counts, sink);
 }
@@ -1493,16 +1592,9 @@ fn report_volume<R: EvidenceReader>(
                         Ok(mft) => {
                             sink.record(Event::NtfsMft(&mft.summary()));
                             counts.volumes_analysed += 1;
-                            // Whatever its records hold (`ADR-0034`).
-                            counts.ntfs_deleted_not_assessed += 1;
-                            let limits = ListLimits::new(MAX_DEPTH);
-                            let listed = ntfs_list::list(evidence, &mft, limits, &mut |item| {
-                                sink.record(Event::NtfsEntry(&item));
-                            });
-                            sink.record(Event::NtfsListed(&listed));
-                            let left = usize::try_from(listed.not_listed()).unwrap_or(usize::MAX);
-                            counts.ntfs_records_not_listed =
-                                counts.ntfs_records_not_listed.saturating_add(left);
+                            ntfs::report_listing(
+                                evidence, &mft, &boot, &site, options, counts, sink,
+                            );
                         }
                         // The evidence failing says nothing about the volume.
                         Err(MftOpenError::Unreadable(error)) => {
@@ -2531,7 +2623,7 @@ mod tests {
         // `ADR-0017` Decision D adds, and a partition entry dropped as
         // malformed. Five are unreachable from any fixture, so this is the
         // only place they are exercised.
-        let kinds: [fn(&mut RunCounts); 18] = [
+        let kinds: [fn(&mut RunCounts); 21] = [
             |counts| counts.table_unread += 1,
             |counts| counts.table_rejected += 1,
             |counts| counts.partitions_anomalous += 1,
@@ -2542,7 +2634,10 @@ mod tests {
             |counts| counts.boot_rejected += 1,
             |counts| counts.ntfs_mft_refused += 1,
             |counts| counts.ntfs_records_not_listed += 1,
-            |counts| counts.ntfs_deleted_not_assessed += 1,
+            |counts| counts.ntfs_reused_records += 1,
+            |counts| counts.ntfs_not_assessed += 1,
+            |counts| counts.ntfs_not_extracted += 1,
+            |counts| counts.ntfs_not_delivered += 1,
             |counts| counts.root_unread += 1,
             |counts| counts.not_assessed += 1,
             |counts| counts.not_extracted += 1,
@@ -3390,6 +3485,7 @@ mod tests {
             },
             Some(0x07),
             false,
+            586_942,
             reporting(),
             &mut counts,
             &mut heard,
@@ -3411,7 +3507,8 @@ mod tests {
         assert_eq!(counts.ntfs_mft_refused(), 0);
         assert_eq!(counts.volumes_analysed(), 1);
         assert_eq!(counts.ntfs_records_not_listed(), 1);
-        assert_eq!(counts.ntfs_deleted_not_assessed(), 1);
+        assert_eq!(counts.ntfs_reused_records(), 1);
+        assert_eq!(counts.ntfs_not_assessed(), 0);
         assert_eq!(counts.coverage(), Coverage::Incomplete);
     }
 
@@ -3449,6 +3546,7 @@ mod tests {
             },
             Some(0x07),
             false,
+            586_942,
             reporting(),
             &mut counts,
             &mut heard,
@@ -3505,6 +3603,7 @@ mod tests {
             },
             None,
             false,
+            586_942,
             reporting(),
             &mut counts,
             &mut heard,
@@ -3565,6 +3664,7 @@ mod tests {
             extent,
             None,
             false,
+            586_942,
             reporting(),
             &mut counts,
             &mut heard,

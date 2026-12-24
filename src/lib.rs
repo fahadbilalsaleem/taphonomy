@@ -18,10 +18,10 @@
 //! ADR-0022's conditions. On an NTFS volume it parses the boot sector,
 //! checks it against the extent and reports the geometry (ADR-0032), reads
 //! the `$MFT` (ADR-0033) and lists the files, directories and named
-//! streams, live (ADR-0034) and deleted (ADR-0035); deleted files are not
-//! assessed, and the volume keeps a gap. Apart from any
-//! filesystem, [`carve`] finds whole JPEG photos by their content, each
-//! `RECONSTRUCTED` and reported per photo (ADR-0036).
+//! streams, live (ADR-0034) and deleted (ADR-0035); it decides each deleted
+//! stream and with `--recover` recovers those that meet ADR-0037's
+//! conditions. Apart from any filesystem, [`carve`] finds whole JPEG photos
+//! by their content, each `RECONSTRUCTED` and reported per photo (ADR-0036).
 //!
 //! Recovery extracts to memory and reports a digest. With `--output` the
 //! same bytes are also written to a file in a directory the operator names,
@@ -42,17 +42,17 @@
 //! is supplied nothing is validated, which is reported rather than left as
 //! a silence.
 //!
-//! A FAT32 artifact is `RECONSTRUCTED` and an exFAT artifact `UNVERIFIED`,
-//! the two levels ADR-0003's model leaves reachable, each reported once for
-//! the run rather than against each entry: ADR-0014 Decision A and
-//! Appendix A.10, ADR-0022 Decision A.
+//! A FAT artifact is `RECONSTRUCTED` and an exFAT or NTFS artifact
+//! `UNVERIFIED`, the two levels ADR-0003's model leaves reachable, each
+//! reported once for the run rather than against each entry: ADR-0014
+//! Decision A and Appendix A.10, ADR-0022 Decision A, ADR-0037 Decision G.
 //!
 //! A run also reports what it did not analyse. A directory that could not
 //! be read, a partition entry with no sectors or reaching past the end of
-//! the image, a partition whose filesystem is none of FAT12, FAT16, FAT32
-//! and exFAT, and a deleted FAT12 or FAT16 file are not analysed, and each
-//! such gap is counted and stated: coverage is
-//! complete, incomplete, or none. A run that analysed nothing past the
+//! the image, and a partition whose filesystem is none of FAT12, FAT16,
+//! FAT32, exFAT and NTFS are not analysed, and each such gap is counted and
+//! stated: coverage is complete, incomplete, or none; with an NTFS volume it
+//! is never complete (ADR-0037). A run that analysed nothing past the
 //! evidence digest exits 3, so a caller cannot take a digest and a silent
 //! stdout for a whole analysis: ADR-0014 Appendix B.
 //!
@@ -90,6 +90,7 @@ pub mod ntfs_boot;
 pub mod ntfs_list;
 pub mod ntfs_mft;
 pub mod ntfs_record;
+pub mod ntfs_recovery;
 pub mod ntfs_runs;
 pub mod partition;
 pub mod validation;

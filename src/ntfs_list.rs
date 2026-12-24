@@ -4,15 +4,15 @@
 //! Paths are built from each name's parent reference, never from a directory
 //! index, by reading parent records; only the last parent resolved is kept.
 //! A base record that is not in use still holds its attributes and is listed
-//! as deleted; its content is not read or judged. No `$ATTRIBUTE_LIST` is
-//! followed: what the base record holds is listed and the record is counted
-//! as not listed.
+//! as deleted; after its lines it is handed to the visitor, which may recover
+//! its content (`ntfs_recovery`). No `$ATTRIBUTE_LIST` is followed: what the
+//! base record holds is listed and the record is counted as not listed.
 
 use crate::evidence::EvidenceReader;
 use crate::filesystem::{le_u16, le_u64};
 use crate::ntfs_mft::{Mft, ReadRecordError};
 use crate::ntfs_record::{
-    Body, MftRecord, RecordError, RecordHeader, TYPE_ATTRIBUTE_LIST, TYPE_DATA, TYPE_FILE_NAME,
+    Body, MftRecord, RecordError, TYPE_ATTRIBUTE_LIST, TYPE_DATA, TYPE_FILE_NAME,
 };
 
 /// The most records one listing visits. The project's choice.
@@ -84,6 +84,8 @@ pub enum Item<'a> {
     },
     /// A record counted as not listed, wholly or in part.
     Counted { record: u64, reason: &'a str },
+    /// A deleted base record, after its lines; not a line itself.
+    Freed { record: &'a MftRecord },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -243,7 +245,7 @@ fn load<R: EvidenceReader>(
     mft: &Mft,
     number: u64,
     freed: bool,
-) -> Result<(RecordHeader, Parsed), Unloaded> {
+) -> Result<(MftRecord, Parsed), Unloaded> {
     let record = mft.read_record(reader, number).map_err(|e| match e {
         ReadRecordError::Unwritten { .. } => Unloaded::Unwritten,
         ReadRecordError::Record(RecordError::Unused) => Unloaded::Unused,
@@ -265,7 +267,7 @@ fn load<R: EvidenceReader>(
         why,
         freed: !in_use,
     })?;
-    Ok((record.header, parsed))
+    Ok((record, parsed))
 }
 
 /// The sequence freeing a record leaves it, as ntfs-3g does (`ADR-0035`).
@@ -327,7 +329,7 @@ impl Paths {
             }
             self.reads += 1;
             let (header, parsed) = match load(reader, mft, number, deleted) {
-                Ok(loaded) => loaded,
+                Ok((record, parsed)) => (record.header, parsed),
                 Err(Unloaded::Unwritten | Unloaded::Unused) => return fail("unused"),
                 Err(Unloaded::NotRead(_)) => return fail("not read"),
                 Err(Unloaded::Refused { .. }) => return fail("refused"),
@@ -364,23 +366,32 @@ impl Paths {
     }
 }
 
+/// What `list` hands each item to, with the evidence it reads.
+type Visit<'a, R> = dyn FnMut(&mut R, Item<'_>) + 'a;
+
 /// Counts `record` in `tally` and says why.
-fn counted(visit: &mut dyn FnMut(Item<'_>), tally: &mut u64, record: u64, reason: &str) {
+fn counted<R>(
+    reader: &mut R,
+    visit: &mut Visit<'_, R>,
+    tally: &mut u64,
+    record: u64,
+    reason: &str,
+) {
     *tally += 1;
-    visit(Item::Counted { record, reason });
+    visit(reader, Item::Counted { record, reason });
 }
 
-struct Lister<'a> {
+struct Lister<'a, 'v, R> {
     paths: Paths,
     summary: ListSummary,
-    visit: &'a mut dyn FnMut(Item<'_>),
+    visit: &'a mut Visit<'v, R>,
     /// Record 5 is a directory the paths can end at, or is already counted.
     root_settled: bool,
 }
 
-impl Lister<'_> {
+impl<R: EvidenceReader> Lister<'_, '_, R> {
     /// Lists one record. `None` if the bound on parent reads ended it.
-    fn record<R: EvidenceReader>(&mut self, reader: &mut R, mft: &Mft, number: u64) -> Option<()> {
+    fn record(&mut self, reader: &mut R, mft: &Mft, number: u64) -> Option<()> {
         let root = number == ROOT;
         match load(reader, mft, number, true) {
             Err(Unloaded::Unwritten) => self.summary.unwritten += 1,
@@ -391,14 +402,17 @@ impl Lister<'_> {
                 self.summary.not_in_use += u64::from(freed);
                 self.root_settled |= root;
                 let reason = format!("refused: {why}");
-                counted(self.visit, &mut self.summary.refused, number, &reason);
+                let tally = &mut self.summary.refused;
+                counted(reader, self.visit, tally, number, &reason);
             }
             Err(Unloaded::NotRead(e)) => {
                 self.root_settled |= root;
                 let reason = format!("not read: {e}");
-                counted(self.visit, &mut self.summary.unreadable, number, &reason);
+                let tally = &mut self.summary.unreadable;
+                counted(reader, self.visit, tally, number, &reason);
             }
-            Ok((header, parsed)) => {
+            Ok((record, parsed)) => {
+                let header = record.header;
                 let directory = header.is_directory();
                 let deleted = !header.in_use();
                 self.root_settled |= root && (parsed.attribute_list || (directory && !deleted));
@@ -421,16 +435,20 @@ impl Lister<'_> {
                 // stopped is counted as not visited.
                 self.summary.not_in_use += u64::from(deleted);
                 for (name, size) in parsed.streams.iter().filter(|(name, _)| !name.is_empty()) {
-                    (self.visit)(Item::Stream {
+                    let item = Item::Stream {
                         record: number,
                         deleted,
                         size: *size,
                         name,
-                    });
+                    };
+                    (self.visit)(reader, item);
                 }
                 if parsed.attribute_list {
                     let tally = &mut self.summary.attribute_list;
-                    counted(self.visit, tally, number, "has an $ATTRIBUTE_LIST");
+                    counted(reader, self.visit, tally, number, "has an $ATTRIBUTE_LIST");
+                }
+                if deleted {
+                    (self.visit)(reader, Item::Freed { record: &record });
                 }
             }
         }
@@ -438,7 +456,7 @@ impl Lister<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn names<R: EvidenceReader>(
+    fn names(
         &mut self,
         reader: &mut R,
         mft: &Mft,
@@ -456,14 +474,15 @@ impl Lister<'_> {
                     Err(orphan)
                 }
             };
-            (self.visit)(Item::Name {
+            let item = Item::Name {
                 record,
                 deleted,
                 directory,
                 size,
                 name: &name.units,
                 place,
-            });
+            };
+            (self.visit)(reader, item);
         }
         Some(())
     }
@@ -474,7 +493,7 @@ pub fn list<R: EvidenceReader>(
     reader: &mut R,
     mft: &Mft,
     limits: ListLimits,
-    visit: &mut dyn FnMut(Item<'_>),
+    visit: &mut Visit<'_, R>,
 ) -> ListSummary {
     let count = mft.summary().record_count;
     let end = count.min(limits.records);
@@ -512,7 +531,7 @@ pub fn list<R: EvidenceReader>(
     let past_bound = count > ROOT && summary.stopped.is_some_and(|(_, first)| first <= ROOT);
     if !root_settled && !past_bound {
         let reason = "root is not a directory in use";
-        counted(visit, &mut summary.root_unusable, ROOT, reason);
+        counted(reader, visit, &mut summary.root_unusable, ROOT, reason);
     }
     summary
 }
@@ -643,6 +662,7 @@ mod tests {
                 format!("{record} {}s {size} {}", mark(deleted), text(name))
             }
             Item::Counted { record, reason } => format!("{record} counted {reason}"),
+            Item::Freed { record } => format!("{} freed", record.number),
         }
     }
 
@@ -652,7 +672,12 @@ mod tests {
         limits: ListLimits,
     ) -> (Vec<String>, ListSummary) {
         let mut lines = Vec::new();
-        let summary = list(reader, mft, limits, &mut |item| lines.push(line(item)));
+        // A freed record's hand-over is not a line.
+        let summary = list(reader, mft, limits, &mut |_, item| {
+            if !matches!(item, Item::Freed { .. }) {
+                lines.push(line(item));
+            }
+        });
         // `$MFT`'s own record has no name here: it is nameless, not listed.
         (lines, summary)
     }
@@ -1214,6 +1239,35 @@ mod tests {
             Some(("the bound on parent records read", 7))
         );
         assert_eq!((summary.attribute_list, summary.not_visited), (0, 9));
+    }
+
+    /// The records handed over for content, in order.
+    fn freed(records: &[(u64, Vec<u8>)], parent_reads: u64) -> Vec<u64> {
+        let mut image = volume(16, records);
+        let mft = open(&mut image);
+        let limits = ListLimits {
+            parent_reads,
+            ..ListLimits::new(128)
+        };
+        let mut handed = Vec::new();
+        list(&mut image, &mft, limits, &mut |_, item| {
+            if let Item::Freed { record } = item {
+                handed.push(record.number);
+            }
+        });
+        handed
+    }
+
+    #[test]
+    fn a_deleted_record_is_handed_over_once_and_not_past_the_parent_bound() {
+        let linked = rec(0, &[name(5, WIN32, "x"), name(5, WIN32, "y"), content(1)]);
+        let live = rec(FILE, &[name(5, WIN32, "l")]);
+        assert_eq!(freed(&[(7, linked), (8, live)], 64), [7]);
+
+        // Its parent is not read, so its lines are not finished.
+        let orphaned = rec(0, &[name(6, WIN32, "x"), content(1)]);
+        let parent = rec(DIR, &[name(5, WIN32, "a")]);
+        assert!(freed(&[(6, parent), (7, orphaned)], 0).is_empty());
     }
 
     #[test]
