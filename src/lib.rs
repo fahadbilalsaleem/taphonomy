@@ -19,7 +19,9 @@
 //! checks it against the extent and reports the geometry (ADR-0032), reads
 //! the `$MFT` (ADR-0033) and lists the files, directories and named
 //! streams, live (ADR-0034) and deleted (ADR-0035); deleted files are not
-//! assessed, and the volume keeps a gap.
+//! assessed, and the volume keeps a gap. Apart from any
+//! filesystem, [`carve`] finds whole JPEG photos by their content, each
+//! `RECONSTRUCTED` and reported per photo (ADR-0036).
 //!
 //! Recovery extracts to memory and reports a digest. With `--output` the
 //! same bytes are also written to a file in a directory the operator names,
@@ -66,6 +68,7 @@
 //! source path for writing. See `docs/SAFETY.md`.
 
 pub mod analysis;
+pub mod carve;
 pub mod confidence;
 pub mod error;
 pub mod evidence;
@@ -82,6 +85,7 @@ pub mod fat_recovery;
 pub mod filesystem;
 pub mod gpt;
 pub mod hash;
+pub mod jpeg;
 pub mod ntfs_boot;
 pub mod ntfs_list;
 pub mod ntfs_mft;
@@ -89,6 +93,10 @@ pub mod ntfs_record;
 pub mod ntfs_runs;
 pub mod partition;
 pub mod validation;
+
+#[cfg(test)]
+#[path = "../tests/support/jpeg.rs"]
+mod test_jpeg;
 
 pub use error::Error;
 pub use evidence::EvidenceFile;

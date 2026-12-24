@@ -38,3 +38,10 @@ path = "fuzz_targets/ntfs_mft.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "jpeg"
+path = "fuzz_targets/jpeg.rs"
+test = false
+doc = false
+bench = false

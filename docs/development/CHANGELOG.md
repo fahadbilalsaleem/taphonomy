@@ -9,6 +9,17 @@ history.
 
 ### Added
 
+- `--carve` finds JPEG photos by their content at every 512-byte sector
+  start of the image, with no filesystem, and writes each whole one under
+  its offset where `--output` is given (`ADR-0036`). Baseline and extended
+  sequential 8-bit JPEGs are checked through the scan data; a failed one is
+  reported `NOT WHOLE` with where, other kinds `NOT CHECKED`. A whole photo
+  is labelled `RECONSTRUCTED`. `--reference-digest` and `--output` now
+  accept `--carve` in place of `--recover`, and an image searched in full
+  exits 0 though no filesystem on it was analysed. A `jpeg` fuzz target is
+  replayed in CI, and `scripts/experiments/carve-score.py` judges what was
+  written against an image's published truth.
+
 - An NTFS volume's deleted files are listed from its `$MFT` records that
   are not in use, each line marked `deleted`, with names, size and named
   streams (`ADR-0035`). Their content is not read or judged, so the volume

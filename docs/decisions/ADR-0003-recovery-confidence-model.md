@@ -428,3 +428,23 @@ lists each level with a count above zero, as `RECONSTRUCTED` is listed
 for FAT32's. Appendix C's
 table is to be read as the state from that commit. Nothing else in it
 changes.
+
+---
+
+## Appendix E: a carved JPEG is `RECONSTRUCTED` (2026-12-24)
+
+`ADR-0036` recovers whole JPEG photos by their content, with no filesystem.
+Each is classified `RECONSTRUCTED` under §3.2: no metadata states its extent,
+which is inferred from its first byte to the end of image marker its own
+structure leads to.
+
+That it parses as a whole JPEG is printed beside the level and is not part
+of it (§4.5). `STRUCTURALLY_VALID` is not assigned: §4.1 allows one level, and
+parts of two photos can parse as one, so the check does not establish that
+the bytes are one file. A digest match does not raise the level (§4.2).
+
+§3.1 holds: a candidate that is not whole, or of a coding that is not checked,
+is listed and never written. §4.7's count adds carved photos to
+`RECONSTRUCTED` on the `artifacts` line.
+
+No decision of this ADR is amended.

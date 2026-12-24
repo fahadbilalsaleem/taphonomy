@@ -374,12 +374,13 @@ those images first.
 
 ---
 
-## Fuzzing covers two targets and runs no campaign in CI
+## Fuzzing replays seeds and runs no campaign in CI
 
-`SECURITY.md` sections 35 and 36 call for fuzzing the parsers. Two fuzz
-targets exist in `fuzz/` (`ADR-0023`): `analyse_image`, which runs the
-whole analysis over a sparse image, and `exfat_reader`, which drives the
-exFAT reader directly. CI replays their seeds and four committed
+`SECURITY.md` sections 35 and 36 call for fuzzing the parsers. Four fuzz
+targets exist in `fuzz/`: `analyse_image`, which runs the whole analysis
+over a sparse image, and `exfat_reader`, which drives the exFAT reader
+directly (both `ADR-0023`), `ntfs_mft` and `jpeg` (both below). CI replays
+their seeds and four committed
 regression inputs, which shows they still run and that a recorded input
 still does not crash; it runs no campaign, so it finds nothing new.
 Campaigns are run locally. The campaigns so far (`EXP-0012`) found no
@@ -397,6 +398,10 @@ What remains uncovered:
   FAT12 and FAT16 are analysed now (`ADR-0028` stage 2) and no seed holds
   a FAT12 or FAT16 volume, so `analyse_image` reaches their code only by
   mutation.
+* The `jpeg` target (`ADR-0036`) checks one input for a whole JPEG. Its
+  seeds are two made photos of a few hundred bytes; no camera's photo is
+  committed, and the sector search and second read of `src/carve.rs` are
+  reached by no target.
 * The command line's rendering of the report in `src/main.rs` is reached
   by no target.
 * The seeds are fixtures and a few made volumes, so inputs far from them
@@ -565,6 +570,28 @@ not extracted. No committed command prints which gap lines the public
 images reach.
 
 Recorded in `ADR-0014` Appendix E and `ADR-0022` section 11.
+
+---
+
+## JPEG carving finds only whole photos at sector starts
+
+`--carve` finds JPEG photos by their content (`ADR-0036`). Its limits:
+
+* Only a photo that begins at a 512-byte sector start is found. One inside
+  another file, or stored with its file system's small files, is not.
+* A photo in pieces is not joined. It is reported `NOT WHOLE`.
+* Baseline and extended sequential JPEGs of 8 bits are checked. Progressive,
+  arithmetic, lossless, hierarchical and 12-bit ones, a frame that states its
+  height after the first scan, and one with more than four components are
+  reported `NOT CHECKED` and not written.
+* What follows the end-of-image marker is not written, though a camera may
+  keep a second image there.
+* A whole JPEG joined from parts of two photos can pass the check.
+* The bytes read for all candidates are bounded at four times the image and
+  64 MiB; past it the rest is reported `NOT CHECKED` and the search
+  `incomplete`.
+* Nothing is compared with the file system: a carved photo may be a file
+  also listed or recovered in the same run.
 
 ---
 

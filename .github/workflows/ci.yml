@@ -106,6 +106,6 @@ jobs:
       # the replay passes without testing anything. A crash exits non-zero.
       - name: Replay the seeds and the regression inputs
         run: |
-          for target in analyse_image exfat_reader ntfs_mft; do
+          for target in analyse_image exfat_reader ntfs_mft jpeg; do
             ./fuzz/target/release/"$target" seeds/*.seed fuzz/regressions/*.seed
           done

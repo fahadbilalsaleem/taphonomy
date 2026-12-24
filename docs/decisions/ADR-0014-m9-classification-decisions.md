@@ -1284,3 +1284,26 @@ extent comes from metadata. Section 3.4's finding stands for FAT32,
 whose extent is inferred and which therefore stays `RECONSTRUCTED`.
 `STRUCTURALLY_VALID`, `PARTIAL` and `UNRECOVERABLE` remain unreachable,
 and `VERIFIED` remains unreached.
+
+---
+
+## Appendix G: carving has its own line, a level on each photo, and one exit status (2026-12-24)
+
+`ADR-0036` adds a search of the whole image that uses no filesystem. Three
+points of this ADR meet it.
+
+**Coverage.** The `coverage` line still states what the filesystem analysis
+covered, and carving changes nothing in it. The search states its own reach:
+`carving complete`, or `carving incomplete` where a sector was unreadable, a
+bound was reached, a photo could not be read a second time, or the search
+stopped. A candidate that is not whole, or not checked because of its coding,
+is not a gap: the search did reach it and says what it found.
+
+**Appendix A.10** keeps the level off the lines of single entries, because
+every entry of one filesystem has the same one. A carved photo's line carries
+its level, since the photo belongs to no volume whose level would cover it.
+
+**Appendix B.10 is amended.** A run that analysed no filesystem exits 3. With
+`--carve` it exits 0 where every sector of the image was searched, whether a
+photo was found or not, and 3 where the search did not reach every sector.
+Its `coverage` line still says `none`.

@@ -994,3 +994,52 @@ same rule, and there is no true path to compare them with.
 
 * A volume on which Windows deleted a directory with files in it, with a
   record of the paths.
+
+## 2026-12-24, JPEG: what can be checked without a filesystem, and the public test images
+
+### Objective
+
+Establish, before Taphonomy recovers photos by their content (`ADR-0036`),
+what of a JPEG can be checked from its bytes alone, and which public images
+state what a correct recovery is.
+
+### Sources
+
+* ITU-T T.81 (09/92): B.1 and B.2 (markers, segments and their order), Annex
+  C (Huffman tables), F.1.2.3 (byte stuffing), F.2.2 (decoding a block) and
+  A.2 (blocks in a scan).
+* NIST CFReDS, the six graphic file carving images `L0` to `L5` with their
+  layouts. No licence statement was found in the layouts' text.
+* Digital Forensics Tool Testing images 8 and 11, with the digests their
+  pages publish.
+* Digital Corpora, `nps-2009-canon2`: six images of one camera card, with
+  `narrative.txt` and `files-gen6.zip`.
+
+### Findings
+
+1. **A sequential JPEG states how many blocks each scan holds** (A.2, B.2.2),
+   so decoding its codes and counting blocks finds most damage: a wrong code,
+   a marker inside a scan, too few blocks or too many.
+2. **It is not proof of one file.** Nothing in the coded data names the photo
+   it belongs to, so parts of two photos of one size and one set of tables can
+   decode as one.
+3. **Other processes need a different check.** In a progressive scan the bits
+   of a refinement depend on the coefficients of earlier scans (Annex G).
+4. **DFTT 11's `haxor2.jpg` has a damaged header byte** and no longer parses.
+5. **Every photo of the camera card that lies in one run starts at a sector.**
+   Its narrative says that some photos are in pieces.
+
+### Implications
+
+`ADR-0036` Decisions A to C and E: sector starts, the full decode, sequential
+coding only, and a level that does not claim one file.
+
+### Confidence
+
+High for the clauses of T.81 and for what the images hold. How often two
+photos' parts decode as one was not measured for this entry.
+
+### Follow-up
+
+* Progressive photos.
+* Photos in pieces: the camera card holds several, with their truth.

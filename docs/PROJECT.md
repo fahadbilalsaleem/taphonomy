@@ -358,7 +358,9 @@ and live file, decides each deleted file in two phases, and with
 `--reference-digest` it is compared against the operator's digest. A FAT32
 artifact is `RECONSTRUCTED` and an exFAT artifact `UNVERIFIED`, the two
 levels `ADR-0003`'s model leaves reachable, and every run states what it
-did not analyse.
+did not analyse. With `--carve` it also finds whole baseline and extended
+sequential JPEGs by their content at sector starts, with no filesystem,
+each `RECONSTRUCTED` (`ADR-0036`).
 
 Milestones M1 to M9 of `ADR-0002` section 8 are complete. M10 added the
 output path (`ADR-0015`), M11 the reading of every directory

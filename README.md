@@ -52,6 +52,11 @@ the measurement is linked.
   ([ADR-0015](docs/decisions/ADR-0015-m10-recovery-output-decisions.md)).
 * Compares a recovery against a digest you supply, and never looks one up
   ([ADR-0013](docs/decisions/ADR-0013-m8-reference-validation-decisions.md)).
+* With `--carve`, finds JPEG photos by their content, at every sector start
+  of the image and with no filesystem, and writes each one that parses from
+  start to end. It is labelled `RECONSTRUCTED`; a photo joined from parts
+  of two can parse too
+  ([ADR-0036](docs/decisions/ADR-0036-jpeg-carving.md)).
 * States its own coverage: every partition, directory or listing it did not
   analyse is counted and named
   ([ADR-0014](docs/decisions/ADR-0014-m9-classification-decisions.md)).
@@ -136,22 +141,23 @@ against them.
 ## Usage
 
 ```text
-taphonomy <evidence-image> [--recover] [--output <directory>] [--reference-digest <hex>]
+taphonomy <evidence-image> [--recover] [--carve] [--output <directory>] [--reference-digest <hex>]
 ```
 
 | Option | Effect |
 | --- | --- |
 | *(none)* | Report what the evidence states. No file content is read. |
 | `--recover` | Read and hash the content of each eligible file. |
-| `--output <directory>` | Also write each recovered file there, then read it back and verify it. The directory may not hold the evidence. |
-| `--reference-digest <hex>` | Compare each recovery against the SHA-256 of the file you are looking for. Requires `--recover`. |
+| `--carve` | Search the whole image for JPEG photos by their content and hash each whole one (`ADR-0036`). |
+| `--output <directory>` | Also write each recovered or carved file there, then read it back and verify it. Requires `--recover` or `--carve`. The directory may not hold the evidence. |
+| `--reference-digest <hex>` | Compare each recovery against the SHA-256 of the file you are looking for. Requires `--recover` or `--carve`. |
 
 | Exit status | Meaning |
 | --- | --- |
 | 0 | The evidence was analysed, completely or in part |
 | 1 | The evidence could not be opened or hashed |
 | 2 | An argument error; no evidence was opened |
-| 3 | Nothing past the evidence digest was analysed |
+| 3 | Nothing past the evidence digest was analysed (with `--carve`, an image searched in full exits 0) |
 | 4 | The report could not be written (standard output was closed or failed); the run stopped, and files already written may be missing from the report |
 
 A gap in coverage does not by itself change the status: it is reported on
@@ -196,6 +202,9 @@ Taphonomy is early, and deliberately narrow.
   identifies itself. On a card written to after a format, none does.
 * FAT32 long file names are not assembled: every FAT32 name is shown in
   its 8.3 form.
+* Carving finds only baseline and extended sequential JPEGs that begin at a
+  sector start and lie in one piece. Progressive ones are reported and not
+  checked, and nothing is joined.
 
 The full list, each with the measurement behind it, is in
 [KNOWN_ISSUES.md](docs/development/KNOWN_ISSUES.md).

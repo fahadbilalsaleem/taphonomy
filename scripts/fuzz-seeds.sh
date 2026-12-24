@@ -31,6 +31,9 @@
 # a fragmented $MFT only, and a seed whose $MFT piece does not start with FILE
 # fails the script.
 #
+# Two seeds more, grey.jpg.seed and colour-restart.jpg.seed, are whole JPEGs
+# made by the script itself, for the jpeg target (ADR-0036).
+#
 # Every seed must be at most 131,072 bytes; a larger one is named and the
 # script exits non-zero, as it does on any other failure.
 set -euo pipefail
@@ -148,4 +151,40 @@ if [ -n "$ntfs" ]; then
     done
 fi
 
-echo "$fixtures fixture seeds, $volumes made volumes ($((volumes * 2)) seeds), $ntfs_seeds NTFS volumes seen, in $out"
+# Two whole baseline JPEGs for the jpeg target (ADR-0036), a few hundred bytes
+# each: grey with one block, and 4:2:0 colour with a restart interval. Both
+# Huffman tables hold the one code "0" (DC difference 0, end of block), so a
+# block is two zero bits.
+python3 - "$out" <<'EOF'
+import struct
+import sys
+
+
+def segment(code, body):
+    return bytes([0xFF, code]) + struct.pack(">H", len(body) + 2) + body
+
+
+def jpeg(width, height, sampling, restart, scan):
+    ids = range(1, len(sampling) + 1)
+    one_code = bytes([1] + [0] * 15 + [0])
+    frame = struct.pack(">BHHB", 8, height, width, len(sampling))
+    frame += b"".join(bytes([i, f, 0]) for i, f in zip(ids, sampling))
+    head = b"\xff\xd8" + segment(0xDB, bytes([0]) + bytes([1] * 64))
+    head += segment(0xC0, frame)
+    head += segment(0xC4, b"\x00" + one_code + b"\x10" + one_code)
+    if restart:
+        head += segment(0xDD, struct.pack(">H", restart))
+    head += segment(0xDA, bytes([len(sampling)]) + b"".join(bytes([i, 0]) for i in ids) + b"\x00\x3f\x00")
+    return head + scan + b"\xff\xd9"
+
+
+seeds = {
+    "grey": jpeg(8, 8, [0x11], 0, b"\x3f"),
+    "colour-restart": jpeg(32, 16, [0x22, 0x11, 0x11], 1, b"\x00\x0f\xff\xd0\x00\x0f"),
+}
+for name, data in seeds.items():
+    with open(f"{sys.argv[1]}/{name}.jpg.seed", "xb") as handle:
+        handle.write(data)
+EOF
+
+echo "$fixtures fixture seeds, $volumes made volumes ($((volumes * 2)) seeds), $ntfs_seeds NTFS volumes seen, 2 JPEG seeds, in $out"

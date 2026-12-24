@@ -24,6 +24,7 @@ use taphonomy::analysis::exfat::{ExFatNotRead, ExFatPhaseTwoStopped, ExFatReache
 use taphonomy::analysis::{
     Coverage, DirectoryPart, Event, MAX_DEPTH, NotReadReason, Options, Reached, RunCounts, Sink,
 };
+use taphonomy::carve;
 use taphonomy::confidence::Confidence;
 use taphonomy::exfat_boot::{BootRegion, ExFatBootSector};
 use taphonomy::exfat_claims::ConditionTwo;
@@ -35,13 +36,14 @@ use taphonomy::fat_recovery::{Extraction, Listing, Output};
 use taphonomy::fat32::{FatBootSector, RootLocation};
 use taphonomy::filesystem::Identification;
 use taphonomy::gpt::{self, HeaderUsed};
+use taphonomy::jpeg::{Fault, Stop};
 use taphonomy::ntfs_boot::NtfsBootSector;
 use taphonomy::ntfs_list::{Item as NtfsItem, ListSummary, Size, TOO_DEEP};
 use taphonomy::ntfs_mft::MftSummary;
 use taphonomy::validation::{Outcome, Validation};
 
 /// One line of usage, printed on any argument error.
-const USAGE: &str = "usage: taphonomy <evidence-image> [--recover] \
+const USAGE: &str = "usage: taphonomy <evidence-image> [--recover] [--carve] \
                      [--output <directory>] [--reference-digest <hex>]";
 
 /// The one writer of the report on standard output.
@@ -126,9 +128,14 @@ fn main() -> ExitCode {
     // value.
     let mut output = None;
 
+    // `ADR-0036`. The fourth flag: `ADR-0015` section 11 reconsiders
+    // hand-rolled parsing at a fifth.
+    let mut carve = false;
+
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--recover") => options.recover = true,
+            Some("--carve") => carve = true,
             // A repeated flag is refused rather than letting the last one
             // win: which directory or digest the operator meant is exactly
             // the ambiguity `CLAUDE.md` section 39 says must be an error.
@@ -188,8 +195,8 @@ fn main() -> ExitCode {
     // `ADR-0013` Decision H. A reference is useless without content to
     // compare, and implying --recover would enable reading a deleted file's
     // content without the operator asking for it.
-    if options.reference.is_some() && !options.recover {
-        say_err!("error: --reference-digest needs --recover, which reads content");
+    if options.reference.is_some() && !options.recover && !carve {
+        say_err!("error: --reference-digest needs --recover or --carve, which read content");
         say_err!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -209,8 +216,8 @@ fn main() -> ExitCode {
     // error, and a differing reference stays zero under `ADR-0013` section 3.
     // `ADR-0015` Decision A. Writing is more than reading, so it inherits
     // `ADR-0010` Decision B's requirement that the operator ask.
-    if options.output.is_some() && !options.recover {
-        say_err!("error: --output needs --recover, which reads content");
+    if options.output.is_some() && !options.recover && !carve {
+        say_err!("error: --output needs --recover or --carve, which read content");
         say_err!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -228,7 +235,7 @@ fn main() -> ExitCode {
     }
 
     let mut out = Report::new();
-    let status = match inspect(&mut out, &path, options) {
+    let status = match inspect(&mut out, &path, options, carve) {
         Ok(Coverage::NothingAnalysed) => ExitCode::from(3),
         Ok(Coverage::Complete | Coverage::Incomplete) => ExitCode::SUCCESS,
         Err(e) => {
@@ -313,6 +320,7 @@ fn inspect(
     out: &mut Report,
     path: &std::ffi::OsStr,
     options: Options<'_>,
+    carve: bool,
 ) -> Result<Coverage, taphonomy::Error> {
     let mut evidence = EvidenceFile::open(path)?;
     let reported = evidence.reported_size();
@@ -334,11 +342,136 @@ fn inspect(
     let mut sink = StdoutSink::new(out);
     let counts = taphonomy::analysis::run(&mut evidence, result.bytes_read, options, &mut sink);
 
-    print_summary(out, &counts, options);
-    print_caveats(out, &counts, options);
+    // `ADR-0036` Decision A: over the whole image, whatever the filesystem
+    // analysis found. A report already lost starts no new writing.
+    let carved = (carve && out.failed.is_none())
+        .then(|| carve_image(out, &mut evidence, result.bytes_read, options));
 
-    Ok(counts.coverage())
+    print_summary(out, &counts, options, carved.as_ref());
+    print_caveats(out, &counts, options, carved.as_ref());
+
+    // `ADR-0036` Decision G: an image searched in full was analysed, though
+    // no filesystem on it was.
+    Ok(match counts.coverage() {
+        Coverage::NothingAnalysed if carved.is_some_and(|c| c.searched()) => Coverage::Incomplete,
+        coverage => coverage,
+    })
 }
+
+/// Searches the image for JPEG photos and reports each (`ADR-0036`).
+fn carve_image(
+    out: &mut Report,
+    evidence: &mut EvidenceFile,
+    length: u64,
+    options: Options<'_>,
+) -> carve::Counts {
+    say!(out);
+    say!(
+        out,
+        "carving      JPEG at 512-byte sector starts, filesystem not used"
+    );
+    let bounds = carve::Bounds::for_image(length);
+    let counts = carve::run(evidence, length, options, bounds, &mut |event| {
+        print_carved(out, event);
+        out.failed.is_some()
+    });
+
+    let state = if counts.complete() {
+        "complete"
+    } else {
+        "incomplete"
+    };
+    say!(out, "carving      {state}");
+    print_count(out, "JPEG headers found", counts.found());
+    print_gap(out, "not whole", counts.not_whole);
+    print_gap(out, "not checked", counts.not_checked);
+    print_gap(out, "not read a second time", counts.lost);
+    print_gap(out, "headers inside a photo", counts.inside_whole);
+    print_gap(out, "artifacts not written", counts.not_delivered);
+    print_gap(out, "stopped by a bound", counts.bounded);
+    print_gap(out, "sectors unreadable", counts.unreadable_sectors);
+    if counts.stopped {
+        say!(out, "  the search stopped before the end of the image");
+    }
+    if counts.whole > 0 {
+        say!(out);
+        for line in CARVE_CAVEAT {
+            say!(out, "{line}");
+        }
+    }
+    counts
+}
+
+/// One candidate. Only a whole one is an artifact and carries a level
+/// (`ADR-0003` section 3.1); the others are never `NOT WRITTEN`, which is a
+/// statement about the destination.
+fn print_carved(out: &mut Report, event: carve::Event<'_>) {
+    let label = |inside: Option<u64>| {
+        inside.map_or_else(String::new, |at| {
+            format!(", inside the header of the jpeg at {at}")
+        })
+    };
+    match event {
+        carve::Event::Whole {
+            offset,
+            inside,
+            whole,
+            extraction,
+            validation,
+            readback_matches,
+        } => {
+            say!(
+                out,
+                "  jpeg at {offset}   {}, parses as a whole JPEG, {}x{}, {} bytes{}",
+                Confidence::of_inferred_run(),
+                whole.width,
+                whole.height,
+                whole.len,
+                label(inside)
+            );
+            print_extraction(out, extraction, validation, readback_matches);
+        }
+        carve::Event::NotWhole {
+            offset,
+            inside,
+            reject,
+        } => {
+            let inside = label(inside);
+            match reject.fault {
+                Fault::NotChecked(_)
+                | Fault::HeaderTooLong
+                | Fault::Stopped(Stop::TooLong | Stop::WorkBound) => say!(
+                    out,
+                    "  jpeg at {offset}   NOT CHECKED: {}{inside}",
+                    reject.fault
+                ),
+                fault => say!(
+                    out,
+                    "  jpeg at {offset}   NOT WHOLE: {fault} at {}{inside}",
+                    reject.at
+                ),
+            }
+        }
+        carve::Event::Lost {
+            offset,
+            why,
+            leftover,
+        } => {
+            say!(out, "  jpeg at {offset}   NOT EXTRACTED: {why}");
+            if let Some(leftover) = leftover {
+                say!(out, "        {leftover}");
+            }
+        }
+    }
+}
+
+/// What a whole JPEG does not establish (`ADR-0036` Decisions E and I).
+const CARVE_CAVEAT: [&str; 4] = [
+    "A whole JPEG parses from start to end. One joined",
+    "from parts of two photos can parse too. It is",
+    "compared with no original, and may also be a file",
+    "listed above.",
+];
 
 /// Renders a run's events to standard output and standard error.
 ///
@@ -1479,7 +1612,12 @@ const GAP_LABEL_WIDTH: usize = 26;
 /// Appendix A.4 measured that such a run reports its error on stderr and
 /// says nothing on stdout, so a reader capturing stdout alone sees a digest
 /// and no indication that nothing else was analysed.
-fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
+fn print_summary(
+    out: &mut Report,
+    counts: &RunCounts,
+    options: Options<'_>,
+    carved: Option<&carve::Counts>,
+) {
     say!(out);
     say!(out, "coverage     {}", counts.coverage());
 
@@ -1571,8 +1709,14 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     // report a zero that the invocation already determined.
     // `ADR-0022` section 3: each level with a count above zero; a run with
     // no exFAT artifact prints the line it printed before.
-    if options.recover {
-        say!(out, "artifacts    {}", artifacts_by_level(counts, options));
+    // `ADR-0036`: a carved photo is an artifact of the same session.
+    if options.recover || carved.is_some() {
+        let photos = carved.map_or(0, |c| c.whole);
+        say!(
+            out,
+            "artifacts    {}",
+            artifacts_by_level(counts, options, photos)
+        );
     }
 
     // Only where a reference was supplied. Where none was, the caveat block
@@ -1580,8 +1724,10 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     // would present one fact about the invocation as two findings. Summed
     // over both filesystems (`ADR-0022` section 11).
     if options.reference.is_some() {
-        let matched = counts.matched() + counts.exfat_matched();
-        let differed = counts.differed(options) + counts.exfat_differed(options);
+        let matched = counts.matched() + counts.exfat_matched() + carved.map_or(0, |c| c.matched);
+        let differed = counts.differed(options)
+            + counts.exfat_differed(options)
+            + carved.map_or(0, |c| c.differed);
         say!(out, "compared     {matched} matched, {differed} differed");
     }
 
@@ -1641,9 +1787,12 @@ fn print_summary(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
 /// The artifacts produced, by level: `0`, or each level with a count above
 /// zero, FAT32's `RECONSTRUCTED` first (`ADR-0022` section 3, `ADR-0003`
 /// section 4.7).
-fn artifacts_by_level(counts: &RunCounts, options: Options<'_>) -> String {
+fn artifacts_by_level(counts: &RunCounts, options: Options<'_>, photos: usize) -> String {
     let levels = [
-        (counts.artifacts(options), Confidence::of_inferred_run()),
+        (
+            counts.artifacts(options) + photos,
+            Confidence::of_inferred_run(),
+        ),
         (counts.exfat_artifacts(), Confidence::of_metadata_extent()),
     ];
     let parts: Vec<String> = levels
@@ -1694,10 +1843,16 @@ fn push_part(parts: &mut Vec<String>, count: usize, label: &str) {
 /// Indented to zero for the same reason. At volume indentation it would
 /// read as a statement about the last volume printed rather than about the
 /// run it now covers.
-fn print_caveats(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
+fn print_caveats(
+    out: &mut Report,
+    counts: &RunCounts,
+    options: Options<'_>,
+    carved: Option<&carve::Counts>,
+) {
     let fat32 = counts.free_runs() > 0;
     let exfat = counts.exfat_recoverable() + counts.exfat_passed() > 0;
-    if !fat32 && !exfat {
+    let carved_match = carved.map_or(0, |c| c.matched);
+    if !fat32 && !exfat && carved_match == 0 {
         return;
     }
 
@@ -1716,7 +1871,7 @@ fn print_caveats(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
     // supplied, and where the content is not distinctive that is weaker
     // evidence than it reads as. Nothing in it is FAT32's, so a match on
     // either filesystem prints it.
-    if counts.matched() + counts.exfat_matched() > 0 {
+    if counts.matched() + counts.exfat_matched() + carved_match > 0 {
         say!(out);
         say!(out, "A match establishes that these bytes are the");
         say!(out, "reference's, byte for byte. Where content is not");
@@ -1747,8 +1902,12 @@ fn print_caveats(out: &mut Report, counts: &RunCounts, options: Options<'_>) {
 
     // Attached to the paragraph above rather than set apart: each is one
     // line about the invocation, not a caveat of its own.
-    if !options.recover {
+    if !options.recover && carved.is_none() {
         say!(out, "No content read. Pass --recover to read it.");
+    } else if !options.recover {
+        if fat32 || exfat {
+            say!(out, "No deleted entry's content read by --recover.");
+        }
     } else if options.reference.is_none() {
         say!(out, "No reference supplied. Nothing was validated.");
     }

@@ -1,7 +1,7 @@
 # Fuzz targets
 
-Three targets, the first two from EXP-0012 (`docs/development/EXPERIMENTS.md`)
-and the third from `ADR-0033`. Nothing
+Four targets, the first two from EXP-0012 (`docs/development/EXPERIMENTS.md`),
+the third from `ADR-0033` and the fourth from `ADR-0036`. Nothing
 here is part of the release binary; this directory has its own
 `[workspace]` and `Cargo.lock`, so the crate's `Cargo.lock` and
 `cargo test --workspace` never see it.
@@ -18,10 +18,13 @@ here is part of the release binary; this directory has its own
   rewrites the end-of-sector words of every `FILE` record
   (`reseal_ntfs_records`), so a mutated record reaches the checks after its
   fixups.
+- `jpeg`: checks the input as it is for a whole JPEG: the marker walk, the
+  Huffman tables and the scan decoder.
 
 The input format and the checksum-resealing mutator are in
 `fuzz_targets/sparse.rs`. Not covered: GPT (the crate does not analyse it),
-NTFS beyond `$MFT`'s records and the CLI's rendering in `src/main.rs`.
+NTFS beyond `$MFT`'s records, the sector search and second read of
+`src/carve.rs`, and the CLI's rendering in `src/main.rs`.
 FAT12 and FAT16 volumes are reached by `analyse_image` through its seeds
 (`ADR-0028`).
 
@@ -42,14 +45,15 @@ whose seed is over the 131,072-byte input limit: the two
 and `fat16-root-full.img` (135,197 bytes). `MADE`, the six volumes written
 by `scripts/experiments/exp-0011-claims-images.sh`, adds each bare and
 wrapped in an MBR (`scripts/experiments/mbr-wrap-sparse.py`), since the analysis reads a
-volume only inside a partition table. `SEEDS` must not exist.
+volume only inside a partition table. `SEEDS` must not exist. The script
+also makes two whole JPEGs, `*.jpg.seed`, for the `jpeg` target.
 
 ## Replay (what CI runs)
 
     cargo build --release --locked --manifest-path fuzz/Cargo.toml \
         --config profile.release.debug-assertions=true \
         --config profile.release.overflow-checks=true
-    for t in analyse_image exfat_reader ntfs_mft; do
+    for t in analyse_image exfat_reader ntfs_mft jpeg; do
         fuzz/target/release/$t SEEDS/*.seed fuzz/regressions/*.seed
     done
 
