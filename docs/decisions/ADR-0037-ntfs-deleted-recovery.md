@@ -157,15 +157,15 @@ with The Sleuth Kit 4.12.1. With this appendix the decision is accepted.
 
 `icat` reads the clusters a record names and cannot tell whose bytes they
 are, so NIST's files were also judged by the tag NIST wrote in every
-512-byte block, which names the file and numbers the block. In 656 every
-block names the file and is in its place. Of the other 21:
+512-byte block, which names the file and numbers the block. In 657 every
+block names the file and is in its place. Of the other 20:
 
-* five carry no tag: two empty files, two shortcuts and one of the recycle
-  bin's own information files;
-* twelve, on `dfr-04`, have names in other scripts and NIST's English name in
-  every block, each in its place;
-* three hold the blocks of the name they stand for: a file in the recycle
-  bin, a hard link and a named stream;
+* five carry no tag: two symbolic links, empty, two shortcuts and one of the
+  recycle bin's own information files;
+* twelve, on `dfr-04`, have names with letters outside ASCII and NIST's
+  English name in every block, each in its place;
+* two hold the blocks of the name they stand for: a file in the recycle bin
+  and a hard link;
 * one is wrong: `Atlas.txt` on `dfr-08`, the file section 6 names.
 
 An independent reader, written apart from this code and not in this
