@@ -20,6 +20,7 @@ use taphonomy::evidence::EvidenceReader;
 use taphonomy::filesystem::{VBR_SIZE, VolumeExtent};
 use taphonomy::ntfs_boot::parse_boot_sector;
 use taphonomy::ntfs_list::{Item, ListLimits, list};
+use taphonomy::ntfs_lznt1::decompress;
 use taphonomy::ntfs_mft::{MAX_MFT_RUNS, Mft, MftLimits};
 use taphonomy::ntfs_record::Body;
 use taphonomy::ntfs_recovery::{Recovery, RecoveryLimits, Source, Verdict};
@@ -40,6 +41,11 @@ fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
 });
 
 fuzz_target!(|data: &[u8]| {
+    // The decompressor, on the input itself too: the images reach it rarely.
+    if let [low, high, unit @ ..] = data {
+        let want = usize::from(u16::from_le_bytes([*low, *high]));
+        let _ = decompress(unit, want, &mut vec![0; 1 << 16]);
+    }
     let Some(mut image) = SparseImage::parse(data) else {
         return;
     };
@@ -86,18 +92,19 @@ fuzz_target!(|data: &[u8]| {
             claim_runs: 256,
             bitmap_bytes: 1 << 17,
             hole_bytes: 1 << 16,
+            extensions: 16,
         };
         let mut recovery = Recovery::new(&mut image, &mft, &boot, extent, recovery_limits);
         list(&mut image, &mft, limits, &mut |image, item| {
             let Item::Freed { record } = item else {
                 return;
             };
-            for decision in recovery.decide(image, record) {
+            for decision in recovery.decide(image, &mft, record) {
                 // A recovered stream is read too, where it is small.
                 if let Verdict::Recover(source) = decision.verdict
                     && !matches!(source, Source::Runs { data, .. } if data > 1 << 16)
                 {
-                    let _ = recovery.zeros_only(image, &source);
+                    let _ = recovery.content_refusal(image, &source);
                     let _ = recovery.extract(image, &source, None);
                 }
             }

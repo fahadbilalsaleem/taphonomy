@@ -609,7 +609,12 @@ whatever its records hold.
 * A file overwritten by a later one whose own record has since been used
   again is recovered with the later file's bytes: the cluster is free and
   nothing in the `$MFT` names the later file. NIST's `dfr-08` holds one.
-  This is why the level is `UNVERIFIED`. `$LogFile` is not read.
+  It need not be rare: on a made volume of 512-byte clusters filled with
+  small files, where a large file was written over deleted ones, deleted,
+  and its record used again, 294 of 947 recovered files held a later file's
+  bytes, and no `$MFT` record named their clusters any more. The generator of
+  that volume is not in the repository. This is why the level is
+  `UNVERIFIED`. `$LogFile` is not read.
 * Where the log sequence number is 0, as ntfs-3g leaves it, the change
   time decides alone, and a clock set back between two files can give the
   older one the later one's clusters.
@@ -619,18 +624,56 @@ whatever its records hold.
   a trimmed drive returns zeros for freed clusters. A file that was written
   with nothing but zeros is refused with them, and a file of which only some
   clusters were trimmed is recovered with zeros in their place.
-* A compressed non-resident stream, an encrypted stream, a record with an
-  `$ATTRIBUTE_LIST` and a volume of more than 4294967295 clusters are not
-  assessed. Without a usable `$Bitmap` only values inside their records
-  are recovered.
+* A stream judged and **refused** (`REFUSED` in the report):
+  * its run list does not decode;
+  * its runs hold fewer bytes than its data size;
+  * two of its own runs name one cluster;
+  * a cluster of it is in use;
+  * another claim on one of its clusters is later, changed at the same time
+    or cannot be ordered;
+  * with `--recover`, its clusters hold only zeros;
+  * its extents do not follow one another from its first cluster to its
+    allocated size, so one is missing;
+  * a unit of a compressed stream does not decompress, or has a cluster
+    after a hole.
+* A stream **not assessed** (`NOT ASSESSED` in the report):
+  * it is encrypted;
+  * it is compressed by another method than LZNT1, in units other than 16
+    clusters, or on clusters over 4096 bytes;
+  * its record has no `$ATTRIBUTE_LIST` and it does not start at its first
+    cluster, so its first extent is elsewhere;
+  * its record has an `$ATTRIBUTE_LIST` and no `$DATA` is left in any record;
+  * its record has more than 8192 extension records;
+  * it is unnamed, has a hole or a valid length short of its data size, and
+    its record holds a reparse point;
+  * the volume has more than 4294967295 clusters;
+  * `$Bitmap` cannot be used, which leaves only values inside their records
+    recovered;
+  * a bound of the project's own was reached: on claims, on `$Bitmap` bytes,
+    or on the bytes written for holes.
+* A stream spread over extension records is put in order by the first
+  cluster of each extent (`ADR-0040`); the `$ATTRIBUTE_LIST`, which a
+  deletion cuts, is not read. Where an extent's record is gone, used again or
+  unreadable the stream is refused. ntfs-3g made the volumes this was proved
+  on; how Windows leaves the extents of a file it deletes was not measured.
+  An extension record's claims carry its file's change time. So a named
+  stream that was deleted while its file lived on, and whose run list lay in
+  an extension record, carries the file's later time: where another file took
+  its clusters in between and was deleted first, the stream is recovered with
+  that file's bytes. Nothing in the records tells this apart.
+* A unit of a compressed file that was overwritten by another compressed unit
+  of the same shape decompresses, and nothing can tell. Without `--recover` no
+  unit is read, so a stream whose unit does not decompress is reported as
+  recoverable.
 * An unnamed stream with a hole, or a valid length short of its data size,
   in a record that holds a `$REPARSE_POINT` is not assessed: Windows' system
   compression, deduplication and files kept online leave that shape and hold
   the content elsewhere. A file whose hole or unwritten end is its own is
   left out with them.
-* No `$ATTRIBUTE_LIST` is followed. What the base record holds is listed,
-  and the record is counted under `NTFS records not listed`: names,
-  streams or the size may lie in other records.
+* The listing follows no `$ATTRIBUTE_LIST`. What the base record holds is
+  listed, and the record is counted under `NTFS records not listed`: names,
+  streams or the size may lie in other records. A deleted file's content is
+  recovered from its extension records all the same (`ADR-0040`).
 * No directory index is read. A path is built from each name's parent
   reference; a name whose path cannot be built is printed as an orphan
   with the reason.

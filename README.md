@@ -44,8 +44,11 @@ the measurement is linked.
   deleted, from its `$MFT`, and recovers a deleted one, in one piece or many,
   where every cluster is free, no other deleted file that names one of them
   changed later, and what they hold is not zeros only, as a drive that has
-  trimmed them returns. Each is labelled `UNVERIFIED`
-  ([ADR-0037](docs/decisions/ADR-0037-ntfs-deleted-recovery.md)).
+  trimmed them returns. A file NTFS compressed, and one whose run list is
+  spread over several `$MFT` records, is recovered too. Each is labelled
+  `UNVERIFIED`
+  ([ADR-0037](docs/decisions/ADR-0037-ntfs-deleted-recovery.md),
+  [ADR-0040](docs/decisions/ADR-0040-ntfs-compressed-and-spread.md)).
 * Finds directories that nothing names, such as the tree a quick format
   leaves behind, and offers the files they list for recovery
   ([ADR-0017](docs/decisions/ADR-0017-m12-orphaned-directory-decisions.md),
@@ -104,11 +107,11 @@ Appendix F). On EXP-0009's two images every recovered file equals, byte
 for byte, what the generator wrote (`tests/exfat_analysis.rs`).
 
 For NTFS, `scripts/experiments/ntfs-recover-check.py` judges every file
-Taphonomy writes. On NIST's 24 NTFS images it wrote 677 files, each equal to
+Taphonomy writes. On NIST's 24 NTFS images it wrote 680 files, each equal to
 what The Sleuth Kit's `icat` reads for the same record, and on 27 volumes
-written through ntfs-3g 1046, each equal to what their generator deleted.
+written through ntfs-3g 1052, each equal to what their generator deleted.
 NIST tags every block with the file it belongs to: by those tags one of the
-677, on `dfr-08`, holds another file's bytes, the case the limitations below
+680, on `dfr-08`, holds another file's bytes, the case the limitations below
 describe ([ADR-0037](docs/decisions/ADR-0037-ntfs-deleted-recovery.md)
 Appendix A).
 
@@ -188,10 +191,12 @@ Taphonomy is early, and deliberately narrow.
 * FAT12, FAT16, FAT32, exFAT and NTFS are analysed and recovered from. On
   NTFS the files, directories and named data streams are listed from the
   `$MFT`, live (`ADR-0034`) and deleted (`ADR-0035`), and deleted ones are
-  recovered (`ADR-0037`), except compressed or encrypted streams and records
-  with an `$ATTRIBUTE_LIST`. A record used again leaves no trace, so an NTFS
-  volume's `coverage` is never `complete`. TexFAT is identified and reported
-  as unsupported.
+  recovered (`ADR-0037`, `ADR-0040`). Among what is left out: encrypted
+  streams, content held elsewhere behind a reparse point, as Windows' system
+  compression and deduplication hold it, and clusters that hold only zeros;
+  [KNOWN_ISSUES.md](docs/development/KNOWN_ISSUES.md) lists every case. A
+  record used again leaves no trace, so an NTFS volume's `coverage` is never
+  `complete`. TexFAT is identified and reported as unsupported.
 * It reads disk images, not physical devices, and only MBR and GPT
   partition tables with 512-byte sectors. A volume with no partition table
   is read when sector 0 is a FAT12, FAT16, FAT32, exFAT or NTFS boot record
@@ -217,7 +222,9 @@ Taphonomy is early, and deliberately narrow.
   exFAT recovery carries a caveat saying so.
 * An NTFS recovery cannot see a file written over the deleted one if that
   file's own record has since been used again; every NTFS recovery carries a
-  caveat saying so.
+  caveat saying so. Nor can it tell that a unit of a compressed file was
+  overwritten by another compressed unit of the same shape. A name kept in
+  an extension record is not listed.
 * A deleted FAT32 directory is read from its first cluster only; a
   listing that may continue past it is reported as a gap.
 * A directory nothing names is found only while its first cluster still
@@ -267,10 +274,8 @@ research in [RESEARCH_LOG.md](docs/development/RESEARCH_LOG.md); changes in
 
 Not yet implemented, in this order:
 
-1. The deleted NTFS files left out today: compressed ones, and those spread
-   over several `$MFT` records.
-2. Progressive JPEG photos, and PNG images, by their content.
-3. Long file names on FAT.
+1. Progressive JPEG photos, and PNG images, by their content.
+2. Long file names on FAT.
 
 Each gets its own decision record, with the measurements it must meet,
 before it is released.

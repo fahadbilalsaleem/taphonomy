@@ -10,7 +10,12 @@
 //! that cannot be used, leave every non-resident stream not assessed. A
 //! record or run list that cannot be read may hide a rival; what was read of
 //! it is kept and the record is counted.
+//!
+//! A compressed stream is read unit by unit through `ntfs_lznt1`, and one
+//! spread over extension records is put in order by its first clusters
+//! (`ADR-0040`). The `$ATTRIBUTE_LIST` itself is not read.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -20,10 +25,12 @@ use crate::exfat_claims::{ClaimRun, Claimant, ConditionTwo, Key, decide};
 use crate::extraction::{ArtifactWriter, Extraction, Leftover};
 use crate::filesystem::{VolumeExtent, le_u64};
 use crate::ntfs_boot::NtfsBootSector;
-use crate::ntfs_list::MAX_RECORDS;
+use crate::ntfs_list::{MAX_RECORDS, freed_sequence};
+use crate::ntfs_lznt1::decompress;
 use crate::ntfs_mft::{MAX_MFT_RUNS, Mft, ReadRecordError, read_runs};
 use crate::ntfs_record::{
-    Attribute, Body, MftRecord, NonResident, RecordError, TYPE_ATTRIBUTE_LIST, TYPE_DATA,
+    ATTRIBUTE_COMPRESSED, ATTRIBUTE_ENCRYPTED, Body, MftRecord, NonResident, RecordError,
+    TYPE_ATTRIBUTE_LIST, TYPE_DATA,
 };
 use crate::ntfs_runs::{DataRun, RunError, decode_runs};
 
@@ -51,6 +58,13 @@ const PIECE: usize = 64 * 1024;
 /// again at every jump.
 const PIECES: usize = 1024;
 
+/// The clusters of a compression unit, the only size read (2 to the 4th).
+const UNIT: usize = 16;
+
+/// The most extension records of one base record. A list of 256 KiB, the most
+/// NTFS allows, names about as many. The project's choice.
+pub const MAX_EXTENSIONS: usize = 8192;
+
 /// Bounds of the project's own, which a test makes small.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RecoveryLimits {
@@ -58,6 +72,7 @@ pub struct RecoveryLimits {
     pub claim_runs: usize,
     pub bitmap_bytes: u64,
     pub hole_bytes: u64,
+    pub extensions: usize,
 }
 
 impl RecoveryLimits {
@@ -67,6 +82,7 @@ impl RecoveryLimits {
             claim_runs: MAX_CLAIM_RUNS,
             bitmap_bytes: MAX_BITMAP_BYTES,
             hole_bytes: image_bytes.saturating_add(HOLE_ALLOWANCE),
+            extensions: MAX_EXTENSIONS,
         }
     }
 }
@@ -91,6 +107,13 @@ pub enum Refusal {
     /// Its clusters were read and hold nothing but zeros, as a drive returns
     /// them once they are trimmed.
     ZerosOnly,
+    /// The extents found do not follow one another from the first cluster to
+    /// the allocated size.
+    MissingExtent,
+    /// A unit of a compressed stream holds what NTFS does not write.
+    Unit {
+        unit: u64,
+    },
 }
 
 impl fmt::Display for Refusal {
@@ -111,6 +134,8 @@ impl fmt::Display for Refusal {
                 write!(f, "another claim on one of its clusters {how}")
             }
             Self::ZerosOnly => f.write_str("its clusters hold only zeros"),
+            Self::MissingExtent => f.write_str("its extents do not make the whole stream"),
+            Self::Unit { unit } => write!(f, "compression unit {unit} does not decompress"),
         }
     }
 }
@@ -131,6 +156,8 @@ pub enum Unassessed {
     /// A reparse point, and a hole or a short valid length, as Windows'
     /// system compression leaves.
     HeldElsewhere,
+    /// More extension records than `MAX_EXTENSIONS`.
+    Extensions,
 }
 
 impl fmt::Display for Unassessed {
@@ -138,7 +165,8 @@ impl fmt::Display for Unassessed {
         f.write_str(match self {
             Self::AttributeList => "has an $ATTRIBUTE_LIST",
             Self::Encrypted => "encrypted",
-            Self::Compressed => "compressed",
+            Self::Compressed => "compressed by a method, unit or cluster size that is not read",
+            Self::Extensions => "has more than 8192 extension records",
             Self::LaterExtent => "its first extent is in another record",
             Self::TooManyClusters => "the volume has more than 4294967295 clusters",
             Self::Bitmap => "$Bitmap cannot be used",
@@ -160,7 +188,158 @@ pub enum Source {
         runs: Vec<DataRun>,
         data: u64,
         valid: u64,
+        compressed: bool,
     },
+}
+
+/// One `$DATA` attribute of a deleted stream, kept apart from its record.
+struct Extent {
+    record: u64,
+    place: usize,
+    id: u16,
+    name: Vec<u8>,
+    flags: u16,
+    body: Stored,
+}
+
+enum Stored {
+    Resident(Vec<u8>),
+    NonResident {
+        start_vcn: u64,
+        end_vcn: u64,
+        unit: u8,
+        allocated: u64,
+        data: u64,
+        valid: u64,
+        run_list: Vec<u8>,
+    },
+}
+
+impl Extent {
+    const fn start_vcn(&self) -> u64 {
+        match self.body {
+            Stored::Resident(_) => 0,
+            Stored::NonResident { start_vcn, .. } => start_vcn,
+        }
+    }
+}
+
+/// Adds the `$DATA` attributes of `record` to `extents`; whether it holds a
+/// `$REPARSE_POINT`.
+fn extents_of(record: &MftRecord, extents: &mut Vec<Extent>) -> bool {
+    let mut reparse = false;
+    for (place, attribute) in record.attributes().map_while(Result::ok).enumerate() {
+        reparse |= attribute.type_code == TYPE_REPARSE_POINT;
+        if attribute.type_code != TYPE_DATA {
+            continue;
+        }
+        let body = match attribute.body {
+            Body::Resident { value } => Stored::Resident(value.to_vec()),
+            Body::NonResident(stream) => Stored::NonResident {
+                start_vcn: stream.start_vcn,
+                end_vcn: stream.end_vcn,
+                unit: stream.compression_unit,
+                allocated: stream.allocated,
+                data: stream.data,
+                valid: stream.valid,
+                run_list: stream.run_list.to_vec(),
+            },
+        };
+        extents.push(Extent {
+            record: record.number,
+            place,
+            id: attribute.id,
+            name: attribute.name.to_vec(),
+            flags: attribute.flags,
+            body,
+        });
+    }
+    reparse
+}
+
+/// The freed base record `record` is an extension of: one that has an
+/// `$ATTRIBUTE_LIST` and was named with the sequence number it had before it
+/// was freed (`ADR-0040` Decision C).
+fn freed_base<R: EvidenceReader>(
+    reader: &mut R,
+    mft: &Mft,
+    record: &MftRecord,
+) -> Option<MftRecord> {
+    let (number, sequence) = record.header.base?;
+    if record.header.in_use() {
+        return None;
+    }
+    let base = mft.read_record(reader, number).ok()?;
+    let listed = base
+        .attributes()
+        .map_while(Result::ok)
+        .any(|a| a.type_code == TYPE_ATTRIBUTE_LIST);
+    let tied = !base.header.in_use()
+        && base.header.base.is_none()
+        && base.header.sequence == freed_sequence(sequence)
+        && listed;
+    tied.then_some(base)
+}
+
+/// The clusters of a compressed stream, a unit at a time and in order; `None`
+/// is a hole.
+fn units(runs: &[DataRun]) -> impl Iterator<Item = [Option<u64>; UNIT]> + '_ {
+    let mut clusters = runs
+        .iter()
+        .flat_map(|run| (0..run.length).map(move |at| run.lcn.map(|lcn| lcn + at)));
+    std::iter::from_fn(move || {
+        let mut unit = [None; UNIT];
+        unit[0] = clusters.next()?;
+        for cluster in &mut unit[1..] {
+            *cluster = clusters.next().flatten();
+        }
+        Some(unit)
+    })
+}
+
+/// The clusters a unit holds, which NTFS puts first; `None` where one comes
+/// after a hole.
+fn held(unit: &[Option<u64>; UNIT]) -> Option<usize> {
+    let held = unit.iter().take_while(|c| c.is_some()).count();
+    unit[held..].iter().all(Option::is_none).then_some(held)
+}
+
+/// Makes the first `want` bytes of a unit in `out`, zeros after them, and
+/// leaves in `raw` the cluster bytes read for them. `None` if the unit does
+/// not decompress.
+fn read_unit<R: EvidenceReader>(
+    reader: &mut R,
+    volume: Volume,
+    unit: &[Option<u64>; UNIT],
+    want: usize,
+    raw: &mut Vec<u8>,
+    out: &mut [u8],
+) -> Result<Option<()>, Error> {
+    raw.clear();
+    out.fill(0);
+    let Some(held) = held(unit) else {
+        return Ok(None);
+    };
+    if want == 0 || held == 0 {
+        return Ok(Some(()));
+    }
+    let cluster = out.len() / UNIT;
+    // A unit stored as it is needs no cluster past the bytes wanted.
+    let needed = if held == UNIT {
+        want.div_ceil(cluster)
+    } else {
+        held
+    };
+    raw.resize(needed * cluster, 0);
+    for (lcn, piece) in unit.iter().flatten().zip(raw.chunks_mut(cluster)) {
+        reader.read_exact_at(volume.start + lcn * volume.cluster_bytes, piece)?;
+    }
+    if held == UNIT {
+        raw.truncate(want);
+        out[..want].copy_from_slice(raw);
+        return Ok(Some(()));
+    }
+    Ok(decompress(raw, want, out))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -178,6 +357,8 @@ pub struct Decision {
     /// The attribute's id, or `None` for a record with an `$ATTRIBUTE_LIST`
     /// whose base record holds no stream.
     pub attribute: Option<u16>,
+    /// The record that holds the stream's first extent, where not `record`.
+    pub extension: Option<u64>,
     pub verdict: Verdict,
 }
 
@@ -185,8 +366,12 @@ impl Decision {
     /// The name a recovered stream is written under. Integers only, so no
     /// byte of the evidence reaches the path.
     pub fn file_name(&self, partition: u16) -> String {
+        // An attribute's number is unique only within its record.
+        let extension = self
+            .extension
+            .map_or_else(String::new, |record| format!("-x{record}"));
         format!(
-            "p{partition}-r{}-s{}-a{}.bin",
+            "p{partition}-r{}-s{}{extension}-a{}.bin",
             self.record,
             self.sequence,
             self.attribute.unwrap_or(0)
@@ -459,6 +644,15 @@ pub struct Recovery {
     holes_left: u64,
     /// Records some claim of which may not have been read.
     unread: u64,
+    /// The base and the number of each extension record of a freed base,
+    /// sorted.
+    extensions: Vec<(u64, u64)>,
+    max_extensions: usize,
+    /// The most runs the streams of one record may join: a hole is no claim,
+    /// so the bound on claims does not count it.
+    max_runs: usize,
+    /// What is left of it for the record being decided.
+    runs_left: usize,
 }
 
 impl Recovery {
@@ -490,10 +684,15 @@ impl Recovery {
             verdicts: Vec::new(),
             holes_left: limits.hole_bytes,
             unread: 0,
+            extensions: Vec::new(),
+            max_extensions: limits.extensions,
+            max_runs: limits.claim_runs,
+            runs_left: 0,
         };
         if recovery.bitmap.is_some() {
             let mut claims = Claims::default();
             recovery.cut = recovery.collect(reader, mft, limits, &mut claims).err();
+            recovery.extensions.sort_unstable();
             if recovery.cut.is_none() {
                 (recovery.owners, recovery.verdicts) = claims.verdicts();
             }
@@ -526,7 +725,7 @@ impl Recovery {
                     continue;
                 }
             };
-            if !self.claim(reader, &record, limits.claim_runs, claims)? {
+            if !self.claim(reader, mft, &record, limits.claim_runs, claims)? {
                 self.unread += 1;
             }
         }
@@ -540,13 +739,36 @@ impl Recovery {
     fn claim<R: EvidenceReader>(
         &mut self,
         reader: &mut R,
+        mft: &Mft,
         record: &MftRecord,
         limit: usize,
         claims: &mut Claims,
     ) -> Result<bool, Unassessed> {
         let volume = self.volume;
         let header = record.header;
-        let time = change_time(record);
+        // A freed record's claims carry its own keys, those of an extension
+        // record its freed base's; any other claim carries none.
+        let base = freed_base(reader, mft, record);
+        let keys = match &base {
+            Some(base) => Some((change_time(base), base.header.lsn)),
+            None if !header.in_use() && header.base.is_none() => {
+                Some((change_time(record), header.lsn))
+            }
+            None => None,
+        };
+        // Before the attributes are walked: one that cannot be read leaves
+        // the record tied, and its stream short of an extent.
+        if let Some(base) = &base
+            && record
+                .attributes()
+                .map_while(Result::ok)
+                .any(|a| matches!(a.type_code, TYPE_DATA | TYPE_REPARSE_POINT))
+        {
+            if self.extensions.len() >= limit {
+                return Err(Unassessed::ClaimBound);
+            }
+            self.extensions.push((base.number, record.number));
+        }
         let mut whole = true;
         for (place, attribute) in record.attributes().enumerate() {
             let Ok(attribute) = attribute else {
@@ -588,12 +810,11 @@ impl Recovery {
             if claims.runs.len() == before {
                 continue;
             }
-            let own = !header.in_use() && header.base.is_none();
             claims.owners.push((record.number, place));
             claims
                 .by_time
-                .push(if own { keyed(time) } else { untimed() });
-            claims.lsn.push(if own { header.lsn } else { 0 });
+                .push(keys.map_or_else(untimed, |(time, _)| keyed(time)));
+            claims.lsn.push(keys.map_or(0, |(_, lsn)| lsn));
         }
         Ok(whole)
     }
@@ -602,88 +823,164 @@ impl Recovery {
     pub fn decide<R: EvidenceReader>(
         &mut self,
         reader: &mut R,
+        mft: &Mft,
         record: &MftRecord,
     ) -> Vec<Decision> {
-        let attributes: Vec<(usize, Attribute<'_>)> = record
+        let number = record.number;
+        let listed = record
             .attributes()
             .map_while(Result::ok)
-            .enumerate()
-            .collect();
-        let listed = attributes
-            .iter()
-            .any(|(_, a)| a.type_code == TYPE_ATTRIBUTE_LIST);
-        let decision = |attribute, verdict| Decision {
-            record: record.number,
+            .any(|a| a.type_code == TYPE_ATTRIBUTE_LIST);
+        let decision = |attribute, extension, verdict| Decision {
+            record: number,
             sequence: record.header.sequence,
             attribute,
+            extension,
             verdict,
         };
-        let reparse = attributes
-            .iter()
-            .any(|(_, a)| a.type_code == TYPE_REPARSE_POINT);
-        let mut decisions = Vec::new();
-        for (place, attribute) in &attributes {
-            if attribute.type_code != TYPE_DATA {
-                continue;
+        let mut extents = Vec::new();
+        let mut reparse = extents_of(record, &mut extents);
+        let mut too_many = false;
+        if listed {
+            let from = self.extensions.partition_point(|&(base, _)| base < number);
+            let to = self.extensions.partition_point(|&(base, _)| base <= number);
+            too_many = to - from > self.max_extensions;
+            if !too_many {
+                for &(_, extension) in &self.extensions[from..to] {
+                    // One that no longer reads leaves its stream short.
+                    if let Ok(extension) = mft.read_record(reader, extension) {
+                        reparse |= extents_of(&extension, &mut extents);
+                    }
+                }
             }
-            let verdict = if listed {
-                Verdict::NotAssessed(Unassessed::AttributeList)
+        }
+        // A listed record's streams are its names; any other's, its
+        // attributes, one for one.
+        let mut streams: Vec<Vec<Extent>> = if listed {
+            let mut named = BTreeMap::<Vec<u8>, Vec<Extent>>::new();
+            for extent in extents {
+                named.entry(extent.name.clone()).or_default().push(extent);
+            }
+            named.into_values().collect()
+        } else {
+            extents.into_iter().map(|extent| vec![extent]).collect()
+        };
+        for stream in &mut streams {
+            stream.sort_by_key(|e| (e.start_vcn(), e.record, e.place));
+        }
+        streams.sort_by_key(|s| (s[0].record != number, s[0].record, s[0].place));
+        // For all of them together: their decisions are held at once.
+        self.runs_left = self.max_runs;
+        let mut decisions = Vec::new();
+        for stream in &streams {
+            let first = &stream[0];
+            let verdict = if too_many {
+                Verdict::NotAssessed(Unassessed::Extensions)
             } else {
                 // A hole in it may then stand for content held elsewhere.
-                let may_be_elsewhere = reparse && attribute.name.is_empty();
-                self.judge(reader, record.number, *place, attribute, may_be_elsewhere)
+                let may_be_elsewhere = reparse && first.name.is_empty();
+                self.judge(reader, listed, stream, may_be_elsewhere)
             };
-            decisions.push(decision(Some(attribute.id), verdict));
+            let extension = (first.record != number).then_some(first.record);
+            decisions.push(decision(Some(first.id), extension, verdict));
         }
         if listed && decisions.is_empty() {
-            let verdict = Verdict::NotAssessed(Unassessed::AttributeList);
-            decisions.push(decision(None, verdict));
+            let why = if too_many {
+                Unassessed::Extensions
+            } else {
+                Unassessed::AttributeList
+            };
+            decisions.push(decision(None, None, Verdict::NotAssessed(why)));
         }
         decisions
     }
 
+    /// Judges one stream from its extents, in order of their first clusters.
     fn judge<R: EvidenceReader>(
         &mut self,
         reader: &mut R,
-        record: u64,
-        place: usize,
-        attribute: &Attribute<'_>,
+        listed: bool,
+        extents: &[Extent],
         may_be_elsewhere: bool,
     ) -> Verdict {
         use Verdict::{NotAssessed, Recover, Refused};
-        if attribute.is_encrypted() {
+        if extents.iter().any(|e| e.flags & ATTRIBUTE_ENCRYPTED != 0) {
             return NotAssessed(Unassessed::Encrypted);
         }
-        let stream = match attribute.body {
-            // A resident value is stored plain whatever the flags say.
-            Body::Resident { value } => return Recover(Source::Resident(value.to_vec())),
-            Body::NonResident(stream) => stream,
+        let first = &extents[0];
+        let (unit, allocated, data, valid) = match first.body {
+            // A resident value is stored plain whatever the flags say, and is
+            // a whole stream.
+            Stored::Resident(ref value) if extents.len() == 1 => {
+                return Recover(Source::Resident(value.clone()));
+            }
+            Stored::Resident(_) => return Refused(Refusal::MissingExtent),
+            Stored::NonResident {
+                unit,
+                allocated,
+                data,
+                valid,
+                ..
+            } => (unit, allocated, data, valid),
         };
-        if attribute.is_compressed() {
+        let volume = self.volume;
+        let compressed = first.flags & ATTRIBUTE_COMPRESSED != 0;
+        // Method 1, LZNT1, in units of 2 to the 4th clusters: the only form
+        // read.
+        if compressed
+            && (first.flags & ATTRIBUTE_COMPRESSED != 1 || unit != 4 || volume.cluster_bytes > 4096)
+        {
             return NotAssessed(Unassessed::Compressed);
         }
-        if stream.start_vcn != 0 {
+        if !listed && first.start_vcn() != 0 {
             return NotAssessed(Unassessed::LaterExtent);
         }
+        // Before the extents are counted: without the claims the extension
+        // records are not all known.
         if let Some(why) = self.cut {
             return NotAssessed(why);
         }
-        let volume = self.volume;
         let Some(bitmap) = &mut self.bitmap else {
             return NotAssessed(Unassessed::Bitmap);
         };
-        let runs = match runs_of(&stream, volume) {
-            Ok(runs) => runs,
-            Err(e) => return Refused(Refusal::RunList(e)),
-        };
+        let mut runs = Vec::new();
+        let mut next = 0u64;
+        for extent in extents {
+            let Stored::NonResident {
+                start_vcn,
+                end_vcn,
+                ref run_list,
+                ..
+            } = extent.body
+            else {
+                return Refused(Refusal::MissingExtent);
+            };
+            if listed && start_vcn != next {
+                return Refused(Refusal::MissingExtent);
+            }
+            next = end_vcn.wrapping_add(1);
+            match decode_runs(run_list, start_vcn, end_vcn, volume.clusters, MAX_MFT_RUNS) {
+                Ok(decoded) => {
+                    let Some(left) = self.runs_left.checked_sub(decoded.len()) else {
+                        return NotAssessed(Unassessed::ClaimBound);
+                    };
+                    self.runs_left = left;
+                    runs.extend(decoded);
+                }
+                Err(e) => return Refused(Refusal::RunList(e)),
+            }
+        }
+        if listed && next.checked_mul(volume.cluster_bytes) != Some(allocated) {
+            return Refused(Refusal::MissingExtent);
+        }
         let clusters = runs
             .iter()
             .fold(0u64, |sum, run| sum.saturating_add(run.length));
-        let held = clusters.saturating_mul(volume.cluster_bytes);
-        if held < stream.data {
+        let held_bytes = clusters.saturating_mul(volume.cluster_bytes);
+        if held_bytes < data {
             return Refused(Refusal::ShortRuns {
-                held,
-                data: stream.data,
+                held: held_bytes,
+                data,
             });
         }
         if overlaps(&runs) {
@@ -703,7 +1000,7 @@ impl Recovery {
             }
             let from = run.vcn.saturating_mul(volume.cluster_bytes);
             let to = from.saturating_add(run.length.saturating_mul(volume.cluster_bytes));
-            read += to.min(stream.valid).saturating_sub(from);
+            read += to.min(valid).saturating_sub(from);
         }
         if free < of {
             return Refused(Refusal::InUse {
@@ -711,24 +1008,78 @@ impl Recovery {
                 of,
             });
         }
-        if let Ok(at) = self.owners.binary_search(&(record, place))
-            && let Some(verdict) = self.verdicts[at]
-            && verdict != ConditionTwo::Holds
-        {
-            return Refused(Refusal::Claimed(verdict));
+        for extent in extents {
+            if let Ok(at) = self.owners.binary_search(&(extent.record, extent.place))
+                && let Some(verdict) = self.verdicts[at]
+                && verdict != ConditionTwo::Holds
+            {
+                return Refused(Refusal::Claimed(verdict));
+            }
         }
-        if may_be_elsewhere && stream.data > read {
+        if may_be_elsewhere && data > read {
             return NotAssessed(Unassessed::HeldElsewhere);
         }
-        // Charged here, so a run with and without content read agree.
-        let Some(left) = self.holes_left.checked_sub(stream.data - read) else {
+        // Charged here, so a run with and without content read agree. For a
+        // compressed stream this is also what decompression adds.
+        let Some(left) = self.holes_left.checked_sub(data - read) else {
             return NotAssessed(Unassessed::HoleBound);
         };
+        // After the charge, which bounds how many units there can be.
+        if compressed {
+            let unit_bytes = UNIT as u64 * volume.cluster_bytes;
+            let written = usize::try_from(valid.div_ceil(unit_bytes)).unwrap_or(usize::MAX);
+            if let Some(n) = units(&runs).take(written).position(|u| held(&u).is_none()) {
+                return Refused(Refusal::Unit { unit: n as u64 });
+            }
+        }
         self.holes_left = left;
         Recover(Source::Runs {
             runs,
-            data: stream.data,
-            valid: stream.valid,
+            data,
+            valid,
+            compressed,
+        })
+    }
+
+    /// The one pass over a recovered stream's content before any file is
+    /// opened: why it is refused after all, if it is.
+    pub fn content_refusal<R: EvidenceReader>(
+        &self,
+        reader: &mut R,
+        source: &Source,
+    ) -> Result<Option<Refusal>, Error> {
+        let Source::Runs {
+            runs,
+            valid,
+            compressed: true,
+            ..
+        } = source
+        else {
+            let zeros = self.zeros_only(reader, source)?;
+            return Ok(zeros.then_some(Refusal::ZerosOnly));
+        };
+        let unit_bytes = UNIT * self.volume.cluster_bytes as usize;
+        let (mut raw, mut out) = (Vec::new(), vec![0u8; unit_bytes]);
+        let (mut read, mut nonzero, mut failed) = (false, false, None);
+        let mut left = *valid;
+        for (unit, clusters) in (0u64..).zip(units(runs)) {
+            // Both reasons known, or nothing more that was written.
+            if left == 0 || (nonzero && failed.is_some()) {
+                break;
+            }
+            let want = usize::try_from(left).map_or(unit_bytes, |n| n.min(unit_bytes));
+            left -= want as u64;
+            let done = read_unit(reader, self.volume, &clusters, want, &mut raw, &mut out)?;
+            read |= !raw.is_empty();
+            nonzero |= raw.iter().any(|&byte| byte != 0);
+            if done.is_none() {
+                failed = failed.or(Some(unit));
+            }
+        }
+        Ok(if read && !nonzero {
+            Some(Refusal::ZerosOnly)
+        } else {
+            failed.map(|unit| Refusal::Unit { unit })
         })
     }
 
@@ -736,7 +1087,7 @@ impl Recovery {
     /// valid length is zero. Stops at the first byte that is not, and reads
     /// nothing for a resident value, a hole or what was never written: those
     /// zeros are the file's own.
-    pub fn zeros_only<R: EvidenceReader>(
+    fn zeros_only<R: EvidenceReader>(
         &self,
         reader: &mut R,
         source: &Source,
@@ -799,7 +1150,17 @@ impl Recovery {
                 writer.push(value);
                 return Ok(());
             }
-            Source::Runs { runs, data, valid } => (runs, *data, *valid),
+            Source::Runs {
+                runs,
+                data,
+                valid,
+                compressed,
+            } => {
+                if *compressed {
+                    return self.unpack(reader, runs, *data, *valid, writer);
+                }
+                (runs, *data, *valid)
+            }
         };
         let mut buffer = vec![0u8; PIECE];
         let mut position = 0u64;
@@ -828,6 +1189,33 @@ impl Recovery {
                 writer.push(piece);
                 position += size as u64;
             }
+        }
+        Ok(())
+    }
+
+    /// The content of a compressed stream, unit by unit.
+    fn unpack<R: EvidenceReader>(
+        &self,
+        reader: &mut R,
+        runs: &[DataRun],
+        data: u64,
+        valid: u64,
+        writer: &mut ArtifactWriter,
+    ) -> Result<(), Error> {
+        let unit_bytes = UNIT * self.volume.cluster_bytes as usize;
+        let (mut raw, mut out) = (Vec::new(), vec![0u8; unit_bytes]);
+        let mut position = 0u64;
+        for (unit, clusters) in (0u64..).zip(units(runs)) {
+            if position >= data {
+                break;
+            }
+            let written = valid.saturating_sub(position);
+            let want = usize::try_from(written).map_or(unit_bytes, |n| n.min(unit_bytes));
+            read_unit(reader, self.volume, &clusters, want, &mut raw, &mut out)?
+                .ok_or(Error::Undecodable { unit })?;
+            let size = usize::try_from(data - position).map_or(unit_bytes, |n| n.min(unit_bytes));
+            writer.push(&out[..size]);
+            position += size as u64;
         }
         Ok(())
     }
@@ -965,7 +1353,7 @@ pub(crate) mod tests {
         let (mut recovery, mft) = recovery(image, limits);
         let record = mft.read_record(image, number).unwrap();
         recovery
-            .decide(image, &record)
+            .decide(image, &mft, &record)
             .into_iter()
             .map(|d| d.verdict)
             .collect()
@@ -1216,7 +1604,6 @@ pub(crate) mod tests {
             (vec![unnamed_compressed(100)], Unassessed::Compressed),
             (vec![flagged(one(100), 0x4000)], Unassessed::Encrypted),
             (vec![flagged(plain.clone(), 0x4000)], Unassessed::Encrypted),
-            (vec![listing.clone(), one(100)], Unassessed::AttributeList),
             // No stream in the base record: still one that is not assessed.
             (vec![listing], Unassessed::AttributeList),
         ];
@@ -1452,7 +1839,7 @@ pub(crate) mod tests {
         };
         let mut recovery = Recovery::new(reader, &mft, boot, extent(), bound);
         let record = mft.read_record(reader, 8).unwrap();
-        recovery.decide(reader, &record).remove(0).verdict
+        recovery.decide(reader, &mft, &record).remove(0).verdict
     }
 
     #[test]
@@ -1509,7 +1896,7 @@ pub(crate) mod tests {
         let mut recovery = Recovery::new(&mut image, &mft, &boot, extent(), limits());
         let mut decide = |number| {
             let record = mft.read_record(&mut image, number).unwrap();
-            recovery.decide(&mut image, &record).remove(0).verdict
+            recovery.decide(&mut image, &mft, &record).remove(0).verdict
         };
         assert_eq!(
             decide(8),
@@ -1538,7 +1925,7 @@ pub(crate) mod tests {
             let mut recovery = Recovery::new(&mut image, &mft, &boot, extent(), limits());
             let record = mft.read_record(&mut image, 8).unwrap();
             assert_eq!(
-                recovery.decide(&mut image, &record)[0].verdict,
+                recovery.decide(&mut image, &mft, &record)[0].verdict,
                 Verdict::NotAssessed(Unassessed::Bitmap)
             );
         }
@@ -1576,7 +1963,7 @@ pub(crate) mod tests {
         let (mut recovery, mft) = recovery(&mut image, limits);
         let mut decide = |number| {
             let record = mft.read_record(&mut image, number).unwrap();
-            recovery.decide(&mut image, &record).remove(0).verdict
+            recovery.decide(&mut image, &mft, &record).remove(0).verdict
         };
         assert!(recovered(&decide(8)));
         assert_eq!(decide(9), Verdict::NotAssessed(Unassessed::HoleBound));
@@ -1593,7 +1980,7 @@ pub(crate) mod tests {
         let mut recovery = Recovery::new(&mut image, &mft, &boot, extent(), limits());
         let record = mft.read_record(&mut image, 8).unwrap();
         assert_eq!(
-            recovery.decide(&mut image, &record)[0].verdict,
+            recovery.decide(&mut image, &mft, &record)[0].verdict,
             Verdict::NotAssessed(Unassessed::TooManyClusters)
         );
     }
@@ -1609,8 +1996,582 @@ pub(crate) mod tests {
             record: 73,
             sequence: 2,
             attribute: Some(4),
+            extension: None,
             verdict: Verdict::NotAssessed(Unassessed::Encrypted),
         };
         assert_eq!(decision.file_name(1), "p1-r73-s2-a4.bin");
+        let spread = Decision {
+            extension: Some(90),
+            ..decision
+        };
+        assert_eq!(spread.file_name(1), "p1-r73-s2-x90-a4.bin");
+    }
+
+    const CLUSTER_BYTES: usize = CLUSTER as usize;
+    const UNIT_BYTES: usize = UNIT * CLUSTER_BYTES;
+
+    fn at(cluster: u64) -> u64 {
+        extent().start_byte().unwrap() + cluster * CLUSTER
+    }
+
+    /// 16 LZNT1 chunks, each of 4096 bytes of `byte`: a whole unit.
+    pub(crate) fn packed(byte: u8) -> Vec<u8> {
+        [0x03, 0xB0, 0b10, byte, 0xFC, 0x0F].repeat(16)
+    }
+
+    fn pattern(bytes: usize) -> Vec<u8> {
+        (0..bytes).map(|i| (i % 253) as u8 + 1).collect()
+    }
+
+    /// One `$DATA` attribute from cluster `start` of the stream, with attribute
+    /// number `id`; `sizes` are allocated, data and valid, which only the
+    /// first extent states.
+    fn part(
+        name: &str,
+        id: u16,
+        start: u64,
+        runs: &[(u64, Option<u64>)],
+        sizes: (u64, u64, u64),
+        flags: u16,
+    ) -> Vec<u8> {
+        let clusters: u64 = runs.iter().map(|r| r.0).sum();
+        let mut before = 0i64;
+        let encoded: Vec<Vec<u8>> = runs
+            .iter()
+            .map(|&(length, lcn)| {
+                let delta = lcn.map(|lcn| {
+                    let delta = lcn as i64 - before;
+                    before = lcn as i64;
+                    delta
+                });
+                run(length, delta)
+            })
+            .collect();
+        // An unnamed compressed header is 0x48 bytes: a name, then dropped,
+        // leaves the run list past it.
+        let spare = if name.is_empty() { "c" } else { name };
+        let mut attribute = non_resident_attribute(
+            TYPE_DATA,
+            &utf16(spare),
+            (start, start + clusters - 1),
+            sizes,
+            &list(&encoded),
+        );
+        if name.is_empty() {
+            attribute[9] = 0;
+        }
+        attribute[0x0E..0x10].copy_from_slice(&id.to_le_bytes());
+        attribute[0x22] = if flags & 1 != 0 { 4 } else { 0 };
+        flagged(attribute, flags)
+    }
+
+    /// The unnamed compressed stream of `runs`, whole.
+    fn compressed(runs: &[(u64, Option<u64>)], data: u64, valid: u64) -> Vec<u8> {
+        let clusters: u64 = runs.iter().map(|r| r.0).sum();
+        part("", 1, 0, runs, (clusters * CLUSTER, data, valid), 0x0001)
+    }
+
+    fn listing() -> Vec<u8> {
+        resident(TYPE_ATTRIBUTE_LIST, 0, &[], &[0; 8])
+    }
+
+    /// A freed extension record of `base`, named with `sequence`.
+    fn child(base: u64, sequence: u16, attributes: &[Vec<u8>]) -> Vec<u8> {
+        let mut record = rec(FREED, attributes);
+        let reference = base | u64::from(sequence) << 48;
+        record[0x20..0x28].copy_from_slice(&reference.to_le_bytes());
+        record
+    }
+
+    /// The decisions for record 8, which `image` holds.
+    fn decisions(image: &mut MemoryImage, limits: RecoveryLimits) -> Vec<Decision> {
+        let (mut recovery, mft) = recovery(image, limits);
+        let record = mft.read_record(image, 8).unwrap();
+        recovery.decide(image, &mft, &record)
+    }
+
+    fn refusal(image: &mut MemoryImage) -> Option<Refusal> {
+        let Verdict::Recover(source) = verdict(image, 8) else {
+            panic!("not recoverable before it is read");
+        };
+        let (recovery, _) = recovery(image, limits());
+        recovery.content_refusal(image, &source).unwrap()
+    }
+
+    pub(crate) fn one_compressed(
+        runs: &[(u64, Option<u64>)],
+        data: u64,
+        valid: u64,
+    ) -> MemoryImage {
+        volume(&[(8, rec(FREED, &[compressed(runs, data, valid)]))], &[])
+    }
+
+    #[test]
+    fn stored_zero_and_compressed_units_give_the_file() {
+        let runs = [(16, Some(100)), (16, None), (1, Some(200)), (15, None)];
+        let data = 3 * UNIT_BYTES as u64 - 10;
+        let mut image = one_compressed(&runs, data, data);
+        image.write(at(100), &pattern(UNIT_BYTES));
+        image.write(at(200), &packed(b'x'));
+        let mut expected = pattern(UNIT_BYTES);
+        expected.resize(2 * UNIT_BYTES, 0);
+        expected.resize(3 * UNIT_BYTES - 10, b'x');
+        assert_eq!(refusal(&mut image), None);
+        assert_extracts(&mut image, 8, &expected);
+    }
+
+    #[test]
+    fn the_valid_length_inside_a_unit_ends_what_is_read() {
+        let runs = [(1, Some(200)), (15, None), (16, Some(100))];
+        let data = 2 * UNIT_BYTES as u64;
+        for valid in [5000, UNIT_BYTES + 100] {
+            let mut image = one_compressed(&runs, data, valid as u64);
+            image.write(at(200), &packed(b'x'));
+            image.write(at(100), &pattern(UNIT_BYTES));
+            let mut expected = vec![b'x'; UNIT_BYTES];
+            expected.extend(pattern(UNIT_BYTES));
+            expected[valid..].fill(0);
+            assert_eq!(refusal(&mut image), None);
+            assert_extracts(&mut image, 8, &expected);
+        }
+        // A chunk of 100 bytes serves 100 and no more.
+        let short = [&[0x63, 0x30][..], &[b'y'; 100]].concat();
+        for (valid, why) in [(100, None), (101, Some(Refusal::Unit { unit: 0 }))] {
+            let mut image = one_compressed(&[(1, Some(200)), (15, None)], 4096, valid);
+            image.write(at(200), &short);
+            assert_eq!(refusal(&mut image), why, "{valid}");
+        }
+    }
+
+    #[test]
+    fn a_cluster_after_a_hole_in_a_unit_refuses() {
+        let size = 2 * UNIT_BYTES as u64;
+        for (runs, unit) in [
+            (
+                vec![(1, Some(100)), (1, None), (1, Some(101)), (29, None)],
+                0,
+            ),
+            (vec![(16, Some(100)), (1, None), (15, Some(200))], 1),
+        ] {
+            let mut image = one_compressed(&runs, size, size);
+            let why = Verdict::Refused(Refusal::Unit { unit });
+            assert_eq!(verdict(&mut image, 8), why);
+            // Past the valid length no unit is made, so none is examined.
+            let mut image = one_compressed(&runs, size, unit * UNIT_BYTES as u64);
+            assert!(recovered(&verdict(&mut image, 8)));
+        }
+    }
+
+    #[test]
+    fn a_unit_that_does_not_decompress_refuses_and_zeros_are_zeros() {
+        let runs = [(16, Some(100)), (1, Some(200)), (15, None)];
+        let size = 2 * UNIT_BYTES as u64;
+        let image = |first: bool, second: &[u8]| {
+            let mut image = one_compressed(&runs, size, size);
+            if first {
+                image.write(at(100), &pattern(UNIT_BYTES));
+            }
+            image.write(at(200), second);
+            image
+        };
+        let bad = Some(Refusal::Unit { unit: 1 });
+        assert_eq!(refusal(&mut image(true, b"nothing of LZNT1")), bad);
+        assert_eq!(refusal(&mut image(true, &[])), bad);
+        assert_eq!(refusal(&mut image(false, &[])), Some(Refusal::ZerosOnly));
+        // A unit that fails before one that holds bytes keeps its number.
+        let reversed = [(1, Some(200)), (15, None), (16, Some(100))];
+        let mut late = one_compressed(&reversed, size, size);
+        late.write(at(100), &pattern(UNIT_BYTES));
+        assert_eq!(refusal(&mut late), Some(Refusal::Unit { unit: 0 }));
+        let two = [(1, Some(200)), (15, None), (1, Some(201)), (15, None)];
+        let mut both = one_compressed(&two, size, size);
+        both.write(at(201), b"nothing of LZNT1");
+        assert_eq!(refusal(&mut both), Some(Refusal::Unit { unit: 0 }));
+
+        // Extracted all the same, as where the evidence reads differently the
+        // second time: an error, and no file.
+        let mut image = image(true, b"nothing of LZNT1");
+        let Verdict::Recover(source) = verdict(&mut image, 8) else {
+            panic!("not recoverable before it is read");
+        };
+        let (recovery, _) = recovery(&mut image, limits());
+        let output = crate::exfat_recovery::tests::scratch("ntfs-unit");
+        let path = output.join("f.bin");
+        let error = recovery
+            .extract(&mut image, &source, Some(path.clone()))
+            .unwrap_err();
+        assert!(matches!(error.cause, Error::Undecodable { unit: 1 }));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn another_method_unit_or_an_8192_cluster_is_not_assessed() {
+        let not_read = Verdict::NotAssessed(Unassessed::Compressed);
+        for (flags, unit) in [(0x0002, 4), (0x0001, 3)] {
+            let mut attribute = compressed(&[(16, Some(100))], 10, 10);
+            attribute = flagged(attribute, flags);
+            attribute[0x22] = unit;
+            let mut image = volume(&[(8, rec(FREED, &[attribute]))], &[]);
+            assert_eq!(verdict(&mut image, 8), not_read);
+        }
+        for (bytes, read) in [(4096, true), (8192, false)] {
+            let mut image = one_compressed(&[(16, Some(100))], 10, 10);
+            let (mut recovery, mft) = recovery(&mut image, limits());
+            recovery.volume.cluster_bytes = bytes;
+            recovery.bitmap.as_mut().unwrap().runs = runs_of_bitmap();
+            let record = mft.read_record(&mut image, 8).unwrap();
+            let verdict = recovery.decide(&mut image, &mft, &record).remove(0).verdict;
+            assert_eq!(verdict != not_read, read, "{bytes}: {verdict:?}");
+        }
+    }
+
+    fn runs_of_bitmap() -> Vec<DataRun> {
+        vec![DataRun {
+            vcn: 0,
+            length: 1,
+            lcn: Some(BITMAP_AT),
+        }]
+    }
+
+    /// Record 8 lists `base`; records 9 and 10 hold `nine` and `ten` as its
+    /// extensions.
+    fn spread(base: &[Vec<u8>], nine: Vec<u8>, ten: Vec<u8>) -> MemoryImage {
+        let attributes = [&[listing()], base].concat();
+        let records = [
+            (8, rec(FREED, &attributes)),
+            (9, child(8, 0, &[nine])),
+            (10, child(8, 0, &[ten])),
+        ];
+        let mut image = volume(&records, &[]);
+        for cluster in 100..103 {
+            image.write(at(cluster), &[cluster as u8; CLUSTER_BYTES]);
+        }
+        image
+    }
+
+    const WHOLE: (u64, u64, u64) = (3 * CLUSTER, 3 * CLUSTER - 5, 3 * CLUSTER - 5);
+    const LATER: (u64, u64, u64) = (0, 0, 0);
+
+    /// Cluster 100 + `vcn`, at `vcn` of an unnamed stream of three clusters.
+    fn third(vcn: u64) -> Vec<u8> {
+        let sizes = if vcn == 0 { WHOLE } else { LATER };
+        part("", 0, vcn, &[(1, Some(100 + vcn))], sizes, 0)
+    }
+
+    #[test]
+    fn extents_are_joined_in_cluster_order_from_any_records() {
+        let mut expected: Vec<u8> = (100..103).flat_map(|c| [c as u8; CLUSTER_BYTES]).collect();
+        expected.truncate(3 * CLUSTER_BYTES - 5);
+        for (base, nine, ten, extension) in [(2, 0, 1, Some(9)), (0, 2, 1, None)] {
+            let mut image = spread(&[third(base)], third(nine), third(ten));
+            let decided = decisions(&mut image, limits());
+            assert_eq!(decided.len(), 1);
+            assert_eq!(decided[0].extension, extension);
+            assert_extracts(&mut image, 8, &expected);
+        }
+    }
+
+    #[test]
+    fn a_missing_first_middle_or_last_extent_or_two_of_one_place_refuses() {
+        let missing = Verdict::Refused(Refusal::MissingExtent);
+        let other = resident(TYPE_DATA, 0, &utf16("other"), b"x");
+        for (first, second) in [(1, 2), (0, 2), (0, 1)] {
+            let mut image = spread(&[third(first)], third(second), other.clone());
+            assert_eq!(verdict(&mut image, 8), missing, "{first} {second}");
+        }
+        let mut image = spread(&[third(0)], third(1), third(1));
+        assert_eq!(verdict(&mut image, 8), missing);
+        // A resident part beside another extent is no whole stream, whether
+        // it comes first or not.
+        let value = resident(TYPE_DATA, 0, &[], b"x");
+        let mut image = spread(&[third(0)], value.clone(), other.clone());
+        assert_eq!(verdict(&mut image, 8), missing);
+        let mut image = spread(&[value], third(0), other);
+        assert_eq!(verdict(&mut image, 8), missing);
+    }
+
+    #[test]
+    fn every_extents_claim_must_hold() {
+        // The rival names a cluster of the second extent alone.
+        let records = [
+            (8, rec(FREED, &[changed(5), listing(), third(0)])),
+            (9, child(8, 0, &[third(1)])),
+            (11, rec(FREED, &[changed(10), one(101)])),
+        ];
+        let part_of = part("", 0, 2, &[(1, Some(102))], LATER, 0);
+        let all = [&records[..], &[(10, child(8, 0, &[part_of]))]].concat();
+        let mut image = volume(&all, &[]);
+        assert_eq!(verdict(&mut image, 8), claimed(ConditionTwo::Later));
+    }
+
+    #[test]
+    fn a_record_that_is_no_freed_listed_base_gives_an_extension_no_time() {
+        let held = || part("", 0, 0, &[(1, Some(100))], (CLUSTER, CLUSTER, CLUSTER), 0);
+        // In use; itself an extension; without a list.
+        let in_use = rec(FLAG_IN_USE, &[changed(5), listing()]);
+        let extension = child(3, 0, &[changed(5), listing()]);
+        let unlisted = rec(FREED, &[changed(5)]);
+        for base in [in_use, extension, unlisted] {
+            let records = [
+                (8, base),
+                (9, child(8, 0, &[held()])),
+                (11, rec(FREED, &[changed(20), one(100)])),
+            ];
+            let mut image = volume(&records, &[]);
+            assert_eq!(verdict(&mut image, 11), claimed(ConditionTwo::Unordered));
+        }
+    }
+
+    #[test]
+    fn extension_records_of_two_bases_in_any_order_are_told_apart() {
+        let other = || part("", 0, 0, &[(1, Some(110))], (CLUSTER, 1, 1), 0);
+        let rest = part("", 0, 1, &[(2, Some(101))], LATER, 0);
+        let records = [
+            (8, rec(FREED, &[listing(), third(0)])),
+            (9, child(12, 0, &[other()])),
+            (10, child(8, 0, &[rest])),
+            (
+                11,
+                child(12, 0, &[resident(TYPE_DATA, 0, &utf16("o"), b"x")]),
+            ),
+            (12, rec(FREED, &[listing()])),
+        ];
+        let mut image = volume(&records, &[]);
+        assert!(recovered(&verdict(&mut image, 8)));
+    }
+
+    #[test]
+    fn extension_records_past_the_bound_on_claims_stop_the_table() {
+        let mut records = vec![(8, rec(FREED, &[listing(), one(100)]))];
+        for number in 9..18 {
+            let value = resident(TYPE_DATA, 0, &utf16("v"), b"x");
+            records.push((number, child(8, 0, &[value])));
+        }
+        let mut image = volume(&records, &[]);
+        let limits = RecoveryLimits {
+            claim_runs: 8,
+            ..limits()
+        };
+        // Nine entries: the table stops, and nothing non-resident is decided.
+        assert!(
+            judged(&mut image, 8, limits).contains(&Verdict::NotAssessed(Unassessed::ClaimBound))
+        );
+    }
+
+    #[test]
+    fn a_stored_units_zeros_are_judged_up_to_the_valid_length() {
+        let mut image = one_compressed(&[(16, Some(100))], 4096, 100);
+        let mut cluster = [0u8; CLUSTER_BYTES];
+        cluster[100..].fill(1);
+        image.write(at(100), &cluster);
+        assert_eq!(refusal(&mut image), Some(Refusal::ZerosOnly));
+    }
+
+    #[test]
+    fn the_runs_a_records_streams_join_are_bounded() {
+        // Five holes of one cluster in each extent: no claim among them.
+        let holes = [(1, None); 5];
+        let sizes = (10 * CLUSTER, 0, 0);
+        let stream = |name: &str| {
+            (
+                part(name, 0, 0, &holes, sizes, 0),
+                part(name, 0, 5, &holes, LATER, 0),
+            )
+        };
+        let (a, b) = stream("a");
+        let (c, d) = stream("c");
+        let records = [
+            (8, rec(FREED, &[listing()])),
+            (9, child(8, 0, &[a])),
+            (10, child(8, 0, &[b])),
+            (11, child(8, 0, &[c])),
+            (12, child(8, 0, &[d])),
+        ];
+        let mut image = volume(&records, &[]);
+        let bound = |claim_runs| RecoveryLimits {
+            claim_runs,
+            ..limits()
+        };
+        let cut = Verdict::NotAssessed(Unassessed::ClaimBound);
+        let at = |image: &mut MemoryImage, runs| judged(image, 8, bound(runs));
+        assert!(at(&mut image, 20).iter().all(recovered));
+        // The two streams share what one record may join.
+        let verdicts = at(&mut image, 19);
+        assert!(recovered(&verdicts[0]));
+        assert_eq!(verdicts[1], cut);
+        assert_eq!(at(&mut image, 9), [cut.clone(), cut]);
+    }
+
+    #[test]
+    fn a_stored_file_with_a_cluster_of_zeros_in_it_keeps_them() {
+        let runs = [(1, Some(100)), (1, Some(101)), (1, Some(102))];
+        let size = 3 * CLUSTER;
+        let file = extents("", &runs, size, size);
+        let mut image = volume(&[(8, rec(FREED, &[file]))], &[]);
+        image.write(at(100), &[1; CLUSTER_BYTES]);
+        image.write(at(102), &[3; CLUSTER_BYTES]);
+        assert_eq!(refusal(&mut image), None);
+        let mut expected = vec![1; CLUSTER_BYTES];
+        expected.resize(2 * CLUSTER_BYTES, 0);
+        expected.resize(3 * CLUSTER_BYTES, 3);
+        assert_extracts(&mut image, 8, &expected);
+    }
+
+    #[test]
+    fn a_unit_past_the_valid_length_is_not_read() {
+        struct Bad(MemoryImage, u64);
+        impl EvidenceReader for Bad {
+            fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+                if offset == self.1 {
+                    return Err(Error::NotFound { path: "bad".into() });
+                }
+                self.0.read_exact_at(offset, buf)
+            }
+        }
+        let runs = [(1, Some(200)), (15, None), (1, Some(201)), (15, None)];
+        let data = 2 * UNIT_BYTES as u64;
+        let mut image = one_compressed(&runs, data, 100);
+        image.write(at(200), &packed(b'x'));
+        let Verdict::Recover(source) = verdict(&mut image, 8) else {
+            panic!("not recoverable before it is read");
+        };
+        let (recovery, _) = recovery(&mut image, limits());
+        let mut reader = Bad(image, at(201));
+        assert!(recovery.extract(&mut reader, &source, None).is_ok());
+    }
+
+    #[test]
+    fn an_extension_of_another_sequence_or_of_a_live_one_is_no_extent() {
+        let missing = Verdict::Refused(Refusal::MissingExtent);
+        let records = |nine: Vec<u8>| {
+            let attributes = [listing(), third(0)];
+            volume(&[(8, rec(FREED, &attributes)), (9, nine)], &[])
+        };
+        let two = || part("", 0, 1, &[(2, Some(101))], LATER, 0);
+        assert!(recovered(&verdict(&mut records(child(8, 0, &[two()])), 8)));
+        // Named with another sequence number, or still in use.
+        assert_eq!(verdict(&mut records(child(8, 5, &[two()])), 8), missing);
+        let mut live = child(8, 0, &[two()]);
+        live[0x16] = FLAG_IN_USE as u8;
+        assert_eq!(verdict(&mut records(live), 8), missing);
+    }
+
+    #[test]
+    fn an_extension_claims_with_its_bases_time_and_sequence_number() {
+        let sizes = (CLUSTER, CLUSTER, CLUSTER);
+        let judged = |base: (u64, u64), rival: (u64, u64)| {
+            let stream = part("", 0, 0, &[(1, Some(100))], sizes, 0);
+            let base_record = with_lsn(rec(FREED, &[changed(base.0), listing()]), base.1);
+            let rival_record = with_lsn(rec(FREED, &[changed(rival.0), one(100)]), rival.1);
+            let records = [
+                (8, base_record),
+                (9, child(8, 0, &[stream])),
+                (11, rival_record),
+            ];
+            let mut image = volume(&records, &[]);
+            (verdict(&mut image, 8), verdict(&mut image, 11))
+        };
+        let (ours, theirs) = judged((10, 0), (5, 0));
+        assert!(recovered(&ours));
+        assert_eq!(theirs, claimed(ConditionTwo::Later));
+        let (ours, theirs) = judged((10, 0), (20, 0));
+        assert_eq!(ours, claimed(ConditionTwo::Later));
+        assert!(recovered(&theirs));
+        let (ours, _) = judged((10, 5), (5, 9));
+        assert!(!recovered(&ours), "the sequence numbers disagree");
+    }
+
+    #[test]
+    fn an_extension_of_a_reused_base_is_a_rival_with_no_time() {
+        let stream = part("", 0, 0, &[(1, Some(100))], (CLUSTER, CLUSTER, CLUSTER), 0);
+        let records = [
+            (8, rec(FLAG_IN_USE, &[listing()])),
+            (9, child(8, 0, &[stream])),
+            (11, rec(FREED, &[changed(20), one(100)])),
+        ];
+        let mut image = volume(&records, &[]);
+        assert_eq!(verdict(&mut image, 11), claimed(ConditionTwo::Unordered));
+    }
+
+    #[test]
+    fn a_listed_record_with_whole_streams_is_recovered() {
+        let named = resident(TYPE_DATA, 2, &utf16("s"), b"named");
+        let attributes = [listing(), one(100), named];
+        let mut image = volume(&[(8, rec(FREED, &attributes))], &[]);
+        let verdicts = judged(&mut image, 8, limits());
+        assert_eq!(verdicts.len(), 2);
+        assert!(verdicts.iter().all(recovered), "{verdicts:?}");
+    }
+
+    #[test]
+    fn two_streams_with_one_attribute_number_get_two_names() {
+        let a = resident(TYPE_DATA, 0, &utf16("a"), b"a");
+        let b = resident(TYPE_DATA, 0, &utf16("b"), b"b");
+        let mut image = spread(&[], a, b);
+        let names: Vec<String> = decisions(&mut image, limits())
+            .iter()
+            .map(|d| d.file_name(1))
+            .collect();
+        assert_eq!(names, ["p1-r8-s0-x9-a0.bin", "p1-r8-s0-x10-a0.bin"]);
+    }
+
+    #[test]
+    fn an_encrypted_extent_or_a_reparse_point_in_an_extension_counts() {
+        let second = flagged(third(1), 0x4000);
+        let mut image = spread(&[third(0)], second, third(2));
+        assert_eq!(
+            verdict(&mut image, 8),
+            Verdict::NotAssessed(Unassessed::Encrypted)
+        );
+        let holed = part(
+            "",
+            0,
+            0,
+            &[(1, Some(100)), (1, None)],
+            (8192, 8192, 8192),
+            0,
+        );
+        let point = resident(TYPE_REPARSE_POINT, 1, &[], &[0; 8]);
+        let other = resident(TYPE_DATA, 0, &utf16("o"), b"x");
+        let mut image = spread(&[holed], point, other);
+        assert_eq!(
+            verdict(&mut image, 8),
+            Verdict::NotAssessed(Unassessed::HeldElsewhere)
+        );
+    }
+
+    #[test]
+    fn the_extension_table_is_bounded_and_so_is_one_records_part_of_it() {
+        let value = |name: &str| resident(TYPE_DATA, 0, &utf16(name), b"x");
+        let mut image = spread(&[one(100)], value("a"), value("b"));
+        let bound = |claim_runs, extensions| RecoveryLimits {
+            claim_runs,
+            extensions,
+            ..limits()
+        };
+        // Records 6 and 8 take two claims; the two extensions two entries.
+        let verdicts = judged(&mut image, 8, bound(1, 8));
+        assert!(
+            verdicts.contains(&Verdict::NotAssessed(Unassessed::ClaimBound)),
+            "{verdicts:?}"
+        );
+        assert_eq!(
+            judged(&mut image, 8, bound(64, 1)),
+            [Verdict::NotAssessed(Unassessed::Extensions)]
+        );
+    }
+
+    #[test]
+    fn without_a_bitmap_a_spread_stream_is_not_assessed() {
+        let records = [
+            (6, rec(FLAG_IN_USE, &[])),
+            (8, rec(FREED, &[listing(), third(0)])),
+            (9, child(8, 0, &[third(1)])),
+        ];
+        let mut image = volume(&records, &[]);
+        assert_eq!(
+            verdict(&mut image, 8),
+            Verdict::NotAssessed(Unassessed::Bitmap)
+        );
     }
 }

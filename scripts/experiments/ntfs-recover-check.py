@@ -6,9 +6,15 @@ Usage: ntfs-recover-check.py [--truth FILE]... BINARY IMAGE...
 For each image: runs BINARY with --recover --output into a fresh folder under
 TMPDIR, then judges each written file. With truth, given as one TSV for each
 image in order (columns id kind path size sha256 state order present_path,
-rows of kind file and state deleted), an unnamed $DATA is right if its size
-and digest are a row's. A named stream, and every file without truth, is right
-if The Sleuth Kit's icat reads the same bytes for that record and attribute.
+rows of kind file or stream and state deleted), an unnamed $DATA is right if its
+size and digest are a row's. A named stream, and every file without truth, is
+right if The Sleuth Kit's icat reads the same bytes for that record and
+attribute.
+
+A stream spread over records is not asked of icat, which follows the damaged
+$ATTRIBUTE_LIST: with truth, every file of a record that has one is judged by
+the truth, and a name with -x (its first extent is in another record) is wrong
+without it, never passed unchecked.
 
 One line per image: right, wrong and, with truth, the deleted files not
 written. Each wrong file is named. Exit 1 if any file is wrong.
@@ -30,7 +36,7 @@ import tempfile
 
 TABLE = re.compile(r"partition (\d+) +type \S+ +start (\d+) ")
 GPT = re.compile(r"partition (\d+) +.*?first LBA (\d+)")
-WRITTEN = re.compile(r"p(\d+)-r(\d+)-s\d+-a(\d+)\.bin")
+WRITTEN = re.compile(r"p(\d+)-r(\d+)-s\d+(-x\d+)?-a(\d+)\.bin")
 UNNAMED = re.compile(r"Type: \$DATA \(128-(\d+)\)\s+Name: (?:N/A|\$Data)\s")
 
 
@@ -58,7 +64,7 @@ def deleted_files(path):
         return collections.Counter(
             (int(r["size"]), r["sha256"])
             for r in rows
-            if r["kind"] == "file" and r["state"] == "deleted"
+            if r["kind"] in ("file", "stream") and r["state"] == "deleted"
         )
 
 
@@ -75,9 +81,10 @@ def judge(binary, image, truth):
             if at := TABLE.match(line) or GPT.match(line):
                 starts[int(at[1])] = int(at[2])
         left = deleted_files(truth) if truth else None
-        right, wrong = 0, []
+        right, wrong, by_icat = 0, [], []
         for name in sorted(os.listdir(out)):
-            partition, record, attribute = map(int, WRITTEN.fullmatch(name).groups())
+            partition, record, extension, attribute = WRITTEN.fullmatch(name).groups()
+            partition, record, attribute = int(partition), int(record), int(attribute)
             with open(os.path.join(out, name), "rb") as handle:
                 own = digest(handle.read())
             where = ("-o", str(starts[partition]), image)
@@ -85,17 +92,27 @@ def judge(binary, image, truth):
             if left is not None:
                 istat = tool(image, "ISTAT", "istat", *where, str(record))
                 unnamed = UNNAMED.findall(istat.decode("utf-8", "replace"))
-                named = str(attribute) not in unnamed
-            if named:
+                spread = b"$ATTRIBUTE_LIST" in istat
+                named = not spread and str(attribute) not in unnamed
+            if extension and left is None:
+                good = False
+            elif named:
                 address = f"{record}-128-{attribute}"
                 good = digest(tool(image, "ICAT", "icat", *where, address)) == own
+                if good:
+                    by_icat.append(own)
             else:
                 good = left[own] > 0
                 left[own] -= good
             right += good
             if not good:
                 wrong.append(name)
-        missing = None if left is None else sum(left.values())
+        missing = None
+        if left is not None:
+            # A named stream icat judged takes its row too, where the truth
+            # has one, after the files the truth alone judges.
+            left -= collections.Counter(by_icat)
+            missing = sum(left.values())
         return right, wrong, missing
 
 

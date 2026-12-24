@@ -20,7 +20,7 @@
 //! the `$MFT` (ADR-0033) and lists the files, directories and named
 //! streams, live (ADR-0034) and deleted (ADR-0035); it decides each deleted
 //! stream and with `--recover` recovers those that meet ADR-0037's
-//! conditions. Apart from any filesystem, [`carve`] finds whole JPEG photos
+//! conditions, compressed and spread streams among them (ADR-0040). Apart from any filesystem, [`carve`] finds whole JPEG photos
 //! by their content, each `RECONSTRUCTED` and reported per photo (ADR-0036).
 //!
 //! Recovery extracts to memory and reports a digest. With `--output` the
@@ -88,6 +88,7 @@ pub mod hash;
 pub mod jpeg;
 pub mod ntfs_boot;
 pub mod ntfs_list;
+pub mod ntfs_lznt1;
 pub mod ntfs_mft;
 pub mod ntfs_record;
 pub mod ntfs_recovery;

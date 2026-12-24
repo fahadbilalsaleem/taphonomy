@@ -1309,6 +1309,11 @@ fn ntfs_content_line(decision: &Decision) -> String {
         Verdict::Refused(why) => format!("REFUSED: {why}"),
         Verdict::NotAssessed(why) => format!("NOT ASSESSED: {why}"),
     };
+    // Attribute numbers repeat from one record to the next.
+    let attribute = match decision.extension {
+        Some(record) => format!("{attribute} in r{record}"),
+        None => attribute,
+    };
     format!(
         "      r{:<8} content {attribute}  {verdict}",
         decision.record
@@ -2365,9 +2370,20 @@ mod tests {
                 record: 73,
                 sequence: 2,
                 attribute,
+                extension: None,
                 verdict,
             })
         };
+        assert_eq!(
+            ntfs_content_line(&Decision {
+                record: 73,
+                sequence: 2,
+                attribute: Some(1),
+                extension: Some(90),
+                verdict: Verdict::Recover(Source::Resident(vec![7; 3])),
+            }),
+            "      r73       content a1 in r90  recoverable, 3 bytes, resident"
+        );
         let runs = |lcn| taphonomy::ntfs_runs::DataRun {
             vcn: 0,
             length: 2,
@@ -2381,6 +2397,7 @@ mod tests {
             runs: vec![runs(Some(9)), runs(None), runs(Some(20))],
             data: 100,
             valid: 100,
+            compressed: false,
         };
         assert_eq!(
             line(Some(2), Verdict::Recover(stored)),

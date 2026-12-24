@@ -271,7 +271,7 @@ fn load<R: EvidenceReader>(
 }
 
 /// The sequence freeing a record leaves it, as ntfs-3g does (`ADR-0035`).
-const fn freed_sequence(sequence: u16) -> u16 {
+pub(crate) const fn freed_sequence(sequence: u16) -> u16 {
     match sequence {
         0 => 0,
         u16::MAX => 1,

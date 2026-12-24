@@ -9,7 +9,7 @@ use crate::evidence::EvidenceReader;
 use crate::ntfs_boot::NtfsBootSector;
 use crate::ntfs_list::{self, Item, ListLimits};
 use crate::ntfs_mft::Mft;
-use crate::ntfs_recovery::{Decision, Recovery, RecoveryLimits, Refusal, Verdict};
+use crate::ntfs_recovery::{Decision, ExtractError, Recovery, RecoveryLimits, Verdict};
 use crate::partition::SECTOR_SIZE;
 use crate::validation::{Outcome, validate};
 
@@ -31,7 +31,7 @@ pub(super) fn report_listing<R: EvidenceReader>(
     let limits = ListLimits::new(MAX_DEPTH);
     let listed = ntfs_list::list(evidence, mft, limits, &mut |evidence, item| match item {
         Item::Freed { record } => {
-            for decision in recovery.decide(evidence, record) {
+            for decision in recovery.decide(evidence, mft, record) {
                 report_decision(
                     evidence, &recovery, decision, partition, options, counts, sink,
                 );
@@ -57,14 +57,19 @@ fn report_decision<R: EvidenceReader>(
     counts: &mut RunCounts,
     sink: &mut dyn Sink,
 ) {
-    // Before any file is opened, as `ADR-0022` Decision G has it for exFAT. An
-    // error here is met again, and reported, where the content is extracted.
+    // Before any file is opened, as `ADR-0022` Decision G has it for exFAT. A
+    // stream that cannot be read here is not extracted: the failure is met
+    // once.
+    let mut unread = None;
     if let Verdict::Recover(source) = &decision.verdict
         && options.recover
         && !sink.stopped()
-        && matches!(recovery.zeros_only(evidence, source), Ok(true))
     {
-        decision.verdict = Verdict::Refused(Refusal::ZerosOnly);
+        match recovery.content_refusal(evidence, source) {
+            Ok(Some(why)) => decision.verdict = Verdict::Refused(why),
+            Ok(None) => {}
+            Err(cause) => unread = Some(cause),
+        }
     }
     sink.record(Event::NtfsContent(&decision));
     let source = match &decision.verdict {
@@ -87,10 +92,16 @@ fn report_decision<R: EvidenceReader>(
         return;
     }
     counts.ntfs_recoverable += 1;
-    let path = options
-        .output
-        .map(|directory| directory.join(decision.file_name(partition)));
-    match recovery.extract(evidence, source, path) {
+    let extracted = match unread {
+        Some(cause) => Err(ExtractError { cause, left: None }),
+        None => {
+            let path = options
+                .output
+                .map(|directory| directory.join(decision.file_name(partition)));
+            recovery.extract(evidence, source, path)
+        }
+    };
+    match extracted {
         Ok(extraction) => {
             let (delivered, readback_matches) = delivery(&extraction);
             if !delivered {
@@ -129,7 +140,8 @@ mod tests {
     use crate::hash::{Sha256Digest, Sha256Hasher};
     use crate::ntfs_mft::tests::{CLUSTER, RECORD, extent};
     use crate::ntfs_record::tests::resident;
-    use crate::ntfs_recovery::tests::{FREED, one, rec, test_boot, volume};
+    use crate::ntfs_recovery::Refusal;
+    use crate::ntfs_recovery::tests::{FREED, one, one_compressed, packed, rec, test_boot, volume};
 
     /// Fails every read that starts at `bad`.
     struct Failing {
@@ -193,8 +205,16 @@ mod tests {
             image: volume(&records, &[101]),
             bad: extent().start_byte().unwrap() + 105 * CLUSTER,
         };
+        report(&mut reader, options, stopped)
+    }
+
+    fn report<R: EvidenceReader>(
+        reader: &mut R,
+        options: Options<'_>,
+        stopped: bool,
+    ) -> (RunCounts, Vec<&'static str>) {
         let boot = test_boot();
-        let mft = Mft::open(&mut reader, &boot, extent(), Default::default()).unwrap();
+        let mft = Mft::open(reader, &boot, extent(), Default::default()).unwrap();
         let VolumeExtent { sector_count, .. } = extent();
         let site = Site {
             extent: extent(),
@@ -204,15 +224,7 @@ mod tests {
         };
         let mut counts = RunCounts::default();
         let mut heard = Names(Vec::new(), stopped);
-        report_listing(
-            &mut reader,
-            &mft,
-            &boot,
-            &site,
-            options,
-            &mut counts,
-            &mut heard,
-        );
+        report_listing(reader, &mft, &boot, &site, options, &mut counts, &mut heard);
         (counts, heard.0)
     }
 
@@ -245,6 +257,71 @@ mod tests {
                 "one unread"
             ]
         );
+    }
+
+    /// Record 8 is a compressed stream of one unit held in cluster 200.
+    fn compressed() -> MemoryImage {
+        let mut image = one_compressed(&[(1, Some(200)), (15, None)], CLUSTER, CLUSTER);
+        image.write(
+            extent().start_byte().unwrap() + 200 * CLUSTER,
+            &packed(b'x'),
+        );
+        image
+    }
+
+    fn recovering(output: &std::path::Path) -> Options<'_> {
+        Options {
+            recover: true,
+            reference: None,
+            output: Some(output),
+        }
+    }
+
+    #[test]
+    fn a_unit_that_does_not_decompress_is_counted_refused_and_opens_no_file() {
+        let output = scratch("ntfs-refused-unit");
+        let mut image = compressed();
+        image.write(extent().start_byte().unwrap() + 200 * CLUSTER, b"no chunk");
+        let (counts, _) = report(&mut image, recovering(&output), false);
+        assert_eq!(counts.ntfs_refused(), 1);
+        assert_eq!(counts.ntfs_artifacts(), 0);
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_stream_of_zeros_is_refused_and_leaves_the_folder_empty() {
+        let output = scratch("ntfs-zeros");
+        let mut image = volume(&[(8, rec(FREED, &[one(100)]))], &[]);
+        let (counts, heard) = report(&mut image, recovering(&output), false);
+        assert_eq!(counts.ntfs_refused(), 1);
+        assert_eq!(heard, ["zeros"]);
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+    }
+
+    /// Fails the first read that starts at `bad`, and no later one.
+    struct FailsOnce(Failing);
+
+    impl EvidenceReader for FailsOnce {
+        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+            let result = self.0.read_exact_at(offset, buf);
+            if result.is_err() {
+                self.0.bad = u64::MAX;
+            }
+            result
+        }
+    }
+
+    #[test]
+    fn a_stream_the_pass_cannot_read_is_not_extracted() {
+        let output = scratch("ntfs-unread");
+        let mut reader = FailsOnce(Failing {
+            image: compressed(),
+            bad: extent().start_byte().unwrap() + 200 * CLUSTER,
+        });
+        let (counts, heard) = report(&mut reader, recovering(&output), false);
+        assert_eq!(counts.ntfs_not_extracted(), 1);
+        assert_eq!(heard, ["content", "not extracted"]);
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
     }
 
     #[test]

@@ -9,6 +9,15 @@ history.
 
 ### Added
 
+- A deleted NTFS file that is compressed, or whose run list is spread over
+  several `$MFT` records, is recovered (`ADR-0040`). A compressed stream is
+  decompressed unit by unit; with `--recover` every unit is tried before a
+  file is opened, and one that does not decompress refuses the stream. The
+  extents of a spread stream are joined by their first clusters, and one
+  missing refuses it. A name whose first extent is in another record carries
+  `-x<record>`. `Error` gains `Undecodable`, and `Error::path` now returns an
+  `Option`.
+
 - `--carve` finds JPEG photos by their content at every 512-byte sector
   start of the image, with no filesystem, and writes each whole one under
   its offset where `--output` is given (`ADR-0036`). Baseline and extended
@@ -26,10 +35,9 @@ history.
   a claim on one of them changed later or cannot be ordered. Each is
   `UNVERIFIED`; `--recover` reads it and `--output` writes it, under a name
   made of numbers. One whose clusters hold only zeros, as a trimmed drive
-  returns them, is refused before a file is opened. Compressed and encrypted
-  streams and records with an `$ATTRIBUTE_LIST` are not assessed, nor, in a
-  record with a `$REPARSE_POINT`, is an unnamed stream that is not all
-  stored. The gap `NTFS deleted not assessed` counts the streams not
+  returns them, is refused before a file is opened. Encrypted streams are
+  not assessed, nor, in a record with a `$REPARSE_POINT`, is an unnamed
+  stream that is not all stored. The gap `NTFS deleted not assessed` counts the streams not
   assessed, and every listed volume has the gap `NTFS reused records`: a
   record used again leaves no trace of its file.
   `scripts/experiments/ntfs-recover-check.py` judges every written file

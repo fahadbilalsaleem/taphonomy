@@ -24,6 +24,11 @@ pub enum Error {
 
     /// An I/O failure occurred while accessing evidence.
     Io { path: PathBuf, source: io::Error },
+
+    /// A unit of a compressed NTFS stream does not decompress. The pass before
+    /// the file is opened refuses such a stream, so this is met only where the
+    /// evidence reads differently the second time.
+    Undecodable { unit: u64 },
 }
 
 impl Error {
@@ -37,13 +42,14 @@ impl Error {
         }
     }
 
-    /// The path this error relates to.
-    pub fn path(&self) -> &std::path::Path {
+    /// The path this error relates to, where it relates to one.
+    pub fn path(&self) -> Option<&std::path::Path> {
         match self {
             Error::NotFound { path }
             | Error::NotAFile { path }
             | Error::PermissionDenied { path }
-            | Error::Io { path, .. } => path,
+            | Error::Io { path, .. } => Some(path),
+            Error::Undecodable { .. } => None,
         }
     }
 }
@@ -62,6 +68,9 @@ impl fmt::Display for Error {
             }
             Error::Io { path, source } => {
                 write!(f, "i/o failure reading {}: {}", path.display(), source)
+            }
+            Error::Undecodable { unit } => {
+                write!(f, "compression unit {unit} does not decompress")
             }
         }
     }
