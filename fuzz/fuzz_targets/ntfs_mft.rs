@@ -1,8 +1,8 @@
 //! Drives the NTFS `$MFT` reader over each partition of a sparse image and
 //! over the whole image as one volume: the boot sector, `$MFT`'s own
 //! record, up to 64 records, every attribute of each, and the run list of
-//! every non-resident one (`ADR-0033`), and the live listing with small
-//! bounds (`ADR-0034`).
+//! every non-resident one (`ADR-0033`), and the listing with small bounds
+//! (`ADR-0034`, `ADR-0035`).
 //!
 //! The whole image is tried as a volume at sector 0 because the analysis
 //! reads a volume only inside a partition table, and the made volumes are

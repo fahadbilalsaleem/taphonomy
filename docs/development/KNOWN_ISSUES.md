@@ -389,7 +389,7 @@ What remains uncovered:
 
 * GPT has no target, because the crate does not analyse it. NTFS has one,
   `ntfs_mft` (`ADR-0033`), reaching the boot sector, `$MFT`, records,
-  attributes, run lists and the live listing (`ADR-0034`). CI's replay
+  attributes, run lists and the listing (`ADR-0034`, `ADR-0035`). CI's replay
   (`.github/workflows/ci.yml`) runs it over one `mkntfs` volume
   (`fixtures/partition/ntfs-mbr.img`), which holds only the system files,
   and the committed regression inputs; no seed from NIST's images is
@@ -568,10 +568,11 @@ Recorded in `ADR-0014` Appendix E and `ADR-0022` section 11.
 
 ---
 
-## NTFS: live files are listed, deleted files are not assessed
+## NTFS: files are listed, deleted files are not assessed
 
 An NTFS volume's live files, directories and named data streams are
-listed from its `$MFT` records (`ADR-0034`). Every listed volume counts
+listed from its `$MFT` records (`ADR-0034`), and the deleted ones from the
+records that are not in use (`ADR-0035`). Every listed volume counts
 one gap, `NTFS deleted not assessed`, whatever its records hold, and
 nothing is recovered or extracted from the volume.
 
@@ -582,8 +583,14 @@ nothing is recovered or extracted from the volume.
   reference; a name whose path cannot be built is printed as an orphan
   with the reason.
 * No time is printed and no file content is read.
-* A record that is not in use, or is an extension record, is only counted.
-  An in-use base record with no name lists only its named streams.
+* A deleted file's line shows what its record holds, not that its content
+  can be read back. A record used again is gone from the listing, and a
+  removed hard link or stream of a live file is not listed.
+* A deleted file's folders are named as they are now: a folder renamed or
+  moved after the deletion gives the file the folder's present name.
+* A freed parent is accepted only at the sequence that one freeing leaves.
+* An extension record is only counted. A base record with no name lists
+  only its named streams.
 * The bounds on records, parent records read and depth are the project's
   own; the first two end the listing and say so.
 * Compared with `fls` on NIST's NTFS images and on volumes written through

@@ -250,7 +250,7 @@ pub enum Event<'a> {
     /// An NTFS volume's `$MFT` was read and checked (`ADR-0033`).
     NtfsMft(&'a MftSummary),
 
-    /// One line of an NTFS volume's live listing (`ADR-0034`).
+    /// One line of an NTFS volume's listing (`ADR-0034`, `ADR-0035`).
     NtfsEntry(&'a NtfsItem<'a>),
 
     /// An NTFS volume's listing ended.

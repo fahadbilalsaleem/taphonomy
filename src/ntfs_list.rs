@@ -1,11 +1,12 @@
-//! An NTFS volume's live files, directories and named data streams, listed
-//! from its `$MFT` records (stage S2, `ADR-0034`).
+//! An NTFS volume's files, directories and named data streams, live and
+//! deleted, listed from its `$MFT` records (`ADR-0034`, `ADR-0035`).
 //!
 //! Paths are built from each name's parent reference, never from a directory
 //! index, by reading parent records; only the last parent resolved is kept.
-//! Records that are not in use are counted and not assessed. No
-//! `$ATTRIBUTE_LIST` is followed: what the base record holds is listed and
-//! the record is counted as not listed.
+//! A base record that is not in use still holds its attributes and is listed
+//! as deleted; its content is not read or judged. No `$ATTRIBUTE_LIST` is
+//! followed: what the base record holds is listed and the record is counted
+//! as not listed.
 
 use crate::evidence::EvidenceReader;
 use crate::filesystem::{le_u16, le_u64};
@@ -67,6 +68,8 @@ pub enum Item<'a> {
     /// first, or why there is none and which record failed.
     Name {
         record: u64,
+        /// The record is not in use.
+        deleted: bool,
         directory: bool,
         size: Option<Size>,
         name: &'a [u16],
@@ -75,6 +78,7 @@ pub enum Item<'a> {
     /// A named `$DATA` stream of the record.
     Stream {
         record: u64,
+        deleted: bool,
         size: Size,
         name: &'a [u16],
     },
@@ -90,7 +94,7 @@ pub struct ListSummary {
     pub extension: u64,
     /// In-use base records with no name and no `$ATTRIBUTE_LIST`.
     pub nameless: u64,
-    /// Orphan lines.
+    /// Orphan lines of live records; deleted ones are not counted.
     pub orphans: u64,
     pub refused: u64,
     pub unreadable: u64,
@@ -222,56 +226,85 @@ enum Unloaded {
     Unwritten,
     Unused,
     NotRead(String),
-    Refused(String),
+    /// `freed` if the header read and says the record is not in use.
+    Refused {
+        why: String,
+        freed: bool,
+    },
     NotInUse,
     Extension,
 }
 
-/// Reads record `number`, which must be an in-use base record. The header
-/// decides before any attribute is parsed.
+/// Reads base record `number`: one in use, or with `freed` also one that is
+/// not. The header decides before any attribute is parsed. A freed extension
+/// record is `NotInUse`.
 fn load<R: EvidenceReader>(
     reader: &mut R,
     mft: &Mft,
     number: u64,
+    freed: bool,
 ) -> Result<(RecordHeader, Parsed), Unloaded> {
     let record = mft.read_record(reader, number).map_err(|e| match e {
         ReadRecordError::Unwritten { .. } => Unloaded::Unwritten,
         ReadRecordError::Record(RecordError::Unused) => Unloaded::Unused,
-        ReadRecordError::Record(e) => Unloaded::Refused(e.to_string()),
+        ReadRecordError::Record(e) => Unloaded::Refused {
+            why: e.to_string(),
+            freed: false,
+        },
         e => Unloaded::NotRead(e.to_string()),
     })?;
-    if !record.header.in_use() {
+    let in_use = record.header.in_use();
+    let extension = record.header.base.is_some();
+    if !in_use && (!freed || extension) {
         return Err(Unloaded::NotInUse);
     }
-    if record.header.base.is_some() {
+    if extension {
         return Err(Unloaded::Extension);
     }
-    let parsed = parse(&record).map_err(Unloaded::Refused)?;
+    let parsed = parse(&record).map_err(|why| Unloaded::Refused {
+        why,
+        freed: !in_use,
+    })?;
     Ok((record.header, parsed))
+}
+
+/// The sequence freeing a record leaves it, as ntfs-3g does (`ADR-0035`).
+const fn freed_sequence(sequence: u16) -> u16 {
+    match sequence {
+        0 => 0,
+        u16::MAX => 1,
+        _ => sequence + 1,
+    }
 }
 
 /// A parent's path, or why it has none and which record failed.
 type Resolved = Result<Vec<Vec<u16>>, (&'static str, u64)>;
 
+/// A parent reference and whether a deleted name holds it: the two resolve
+/// by different rules.
+type Key = ((u64, u16), bool);
+
 struct Paths {
     limits: ListLimits,
     reads: u64,
     /// The last parent resolved: siblings follow one another.
-    last: Option<((u64, u16), Resolved)>,
+    last: Option<(Key, Resolved)>,
 }
 
 impl Paths {
-    /// The path of the directory `reference` names, or `None` if the bound on
-    /// parent reads is reached.
+    /// The path of the directory `reference` names for a live or a `deleted`
+    /// name, or `None` if the bound on parent reads is reached.
     fn resolve<R: EvidenceReader>(
         &mut self,
         reader: &mut R,
         mft: &Mft,
         reference: (u64, u16),
+        deleted: bool,
     ) -> Option<&Resolved> {
-        if self.last.as_ref().is_none_or(|(r, _)| *r != reference) {
-            let resolved = self.walk(reader, mft, reference)?;
-            self.last = Some((reference, resolved));
+        let key = (reference, deleted);
+        if self.last.as_ref().is_none_or(|(k, _)| *k != key) {
+            let resolved = self.walk(reader, mft, reference, deleted)?;
+            self.last = Some((key, resolved));
         }
         self.last.as_ref().map(|(_, resolved)| resolved)
     }
@@ -281,6 +314,7 @@ impl Paths {
         reader: &mut R,
         mft: &Mft,
         (mut number, mut sequence): (u64, u16),
+        deleted: bool,
     ) -> Option<Resolved> {
         let mut path = Vec::new();
         loop {
@@ -292,18 +326,26 @@ impl Paths {
                 return None;
             }
             self.reads += 1;
-            let (header, parsed) = match load(reader, mft, number) {
+            let (header, parsed) = match load(reader, mft, number, deleted) {
                 Ok(loaded) => loaded,
                 Err(Unloaded::Unwritten | Unloaded::Unused) => return fail("unused"),
                 Err(Unloaded::NotRead(_)) => return fail("not read"),
-                Err(Unloaded::Refused(_)) => return fail("refused"),
+                Err(Unloaded::Refused { .. }) => return fail("refused"),
                 Err(Unloaded::NotInUse) => return fail("not in use"),
                 Err(Unloaded::Extension) => return fail("not a directory"),
             };
+            if number == ROOT && !header.in_use() {
+                return fail("not in use");
+            }
             if !header.is_directory() {
                 return fail("not a directory");
             }
-            if header.sequence != sequence {
+            let wanted = if header.in_use() {
+                sequence
+            } else {
+                freed_sequence(sequence)
+            };
+            if header.sequence != wanted {
                 return fail("sequence differs");
             }
             if number == ROOT {
@@ -340,14 +382,15 @@ impl Lister<'_> {
     /// Lists one record. `None` if the bound on parent reads ended it.
     fn record<R: EvidenceReader>(&mut self, reader: &mut R, mft: &Mft, number: u64) -> Option<()> {
         let root = number == ROOT;
-        match load(reader, mft, number) {
+        match load(reader, mft, number, true) {
             Err(Unloaded::Unwritten) => self.summary.unwritten += 1,
             Err(Unloaded::Unused) => self.summary.unused += 1,
             Err(Unloaded::NotInUse) => self.summary.not_in_use += 1,
             Err(Unloaded::Extension) => self.summary.extension += 1,
-            Err(Unloaded::Refused(e)) => {
+            Err(Unloaded::Refused { why, freed }) => {
+                self.summary.not_in_use += u64::from(freed);
                 self.root_settled |= root;
-                let reason = format!("refused: {e}");
+                let reason = format!("refused: {why}");
                 counted(self.visit, &mut self.summary.refused, number, &reason);
             }
             Err(Unloaded::NotRead(e)) => {
@@ -357,7 +400,8 @@ impl Lister<'_> {
             }
             Ok((header, parsed)) => {
                 let directory = header.is_directory();
-                self.root_settled |= root && (directory || parsed.attribute_list);
+                let deleted = !header.in_use();
+                self.root_settled |= root && (parsed.attribute_list || (directory && !deleted));
                 let data = parsed.streams.iter().find(|(name, _)| name.is_empty());
                 let size = match data {
                     Some(&(_, size)) => Some(size),
@@ -367,14 +411,19 @@ impl Lister<'_> {
                 };
                 // Record 5's own name is the root itself.
                 if !root {
-                    if parsed.names.is_empty() && !parsed.attribute_list {
+                    if parsed.names.is_empty() && !parsed.attribute_list && !deleted {
                         self.summary.nameless += 1;
                     }
-                    self.names(reader, mft, number, directory, size, &parsed.names)?;
+                    let names = &parsed.names;
+                    self.names(reader, mft, number, deleted, directory, size, names)?;
                 }
+                // Only after the names: a record the bound on parent reads
+                // stopped is counted as not visited.
+                self.summary.not_in_use += u64::from(deleted);
                 for (name, size) in parsed.streams.iter().filter(|(name, _)| !name.is_empty()) {
                     (self.visit)(Item::Stream {
                         record: number,
+                        deleted,
                         size: *size,
                         name,
                     });
@@ -388,25 +437,28 @@ impl Lister<'_> {
         Some(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn names<R: EvidenceReader>(
         &mut self,
         reader: &mut R,
         mft: &Mft,
         record: u64,
+        deleted: bool,
         directory: bool,
         size: Option<Size>,
         names: &[Name],
     ) -> Option<()> {
         for name in listed_names(names) {
-            let place = match self.paths.resolve(reader, mft, name.parent)? {
+            let place = match self.paths.resolve(reader, mft, name.parent, deleted)? {
                 Ok(path) => Ok(path.as_slice()),
                 &Err(orphan) => {
-                    self.summary.orphans += 1;
+                    self.summary.orphans += u64::from(!deleted);
                     Err(orphan)
                 }
             };
             (self.visit)(Item::Name {
                 record,
+                deleted,
                 directory,
                 size,
                 name: &name.units,
@@ -550,6 +602,10 @@ mod tests {
         String::from_utf16_lossy(units)
     }
 
+    fn mark(deleted: bool) -> &'static str {
+        if deleted { "deleted " } else { "" }
+    }
+
     fn line(item: Item<'_>) -> String {
         let kind = |directory| if directory { "d" } else { "f" };
         let bytes = |size| match size {
@@ -561,6 +617,7 @@ mod tests {
         match item {
             Item::Name {
                 record,
+                deleted,
                 directory,
                 size,
                 name,
@@ -573,10 +630,17 @@ mod tests {
                     }
                     Err((why, parent)) => format!("orphan({why} r{parent}) {}", text(name)),
                 };
-                format!("{record} {} {} {place}", kind(directory), bytes(size))
+                let kind = kind(directory);
+                format!("{record} {}{kind} {} {place}", mark(deleted), bytes(size))
             }
-            Item::Stream { record, size, name } => {
-                format!("{record} s {} {}", bytes(Some(size)), text(name))
+            Item::Stream {
+                record,
+                deleted,
+                size,
+                name,
+            } => {
+                let size = bytes(Some(size));
+                format!("{record} {}s {size} {}", mark(deleted), text(name))
             }
             Item::Counted { record, reason } => format!("{record} counted {reason}"),
         }
@@ -756,8 +820,235 @@ mod tests {
             (7, rec(0, &[damaged])),
             (8, rec(FILE, &[name(7, WIN32, "f")])),
         ]);
-        assert_eq!(lines, ["8 f none orphan(not in use r7) f"]);
-        assert_eq!((summary.not_in_use, summary.refused), (1, 0));
+        // The listing of record 7 itself does parse it, and refuses it.
+        assert!(lines[0].starts_with("7 counted refused: "), "{lines:?}");
+        assert_eq!(lines[1..], ["8 f none orphan(not in use r7) f"]);
+        assert_eq!((summary.not_in_use, summary.refused), (1, 1));
+    }
+
+    /// A record that is not in use.
+    const FREED: u16 = 0;
+    const FREED_DIR: u16 = FLAG_DIRECTORY;
+
+    fn seq(mut record: Vec<u8>, sequence: u16) -> Vec<u8> {
+        record[0x10..0x12].copy_from_slice(&sequence.to_le_bytes());
+        record
+    }
+
+    fn name_at(parent: u64, sequence: u16, text: &str) -> Vec<u8> {
+        let value = name_value(parent, sequence, WIN32, text);
+        resident(TYPE_FILE_NAME, 0, &[], &value)
+    }
+
+    /// The line of record 8, a file naming record 7 with `reference`.
+    fn child(flags: u16, reference: u16, parent: Vec<u8>) -> String {
+        let file = rec(flags, &[name_at(7, reference, "f")]);
+        let (lines, summary) = run(&[(7, parent), (8, file)]);
+        let line = lines.into_iter().find(|l| l.starts_with("8 ")).unwrap();
+        // Deleted orphans are not in the orphan names figure.
+        assert_eq!(
+            summary.orphans,
+            u64::from(flags == FILE && line.contains('('))
+        );
+        line
+    }
+
+    #[test]
+    fn a_freed_parent_needs_the_sequence_freeing_leaves() {
+        let path = "8 deleted f none /g/f";
+        let differs = "8 deleted f none orphan(sequence differs r7) f";
+        for (reference, sequence, want) in [
+            (3, 3, differs),
+            (3, 4, path),
+            (3, 5, differs),
+            (u16::MAX, 1, path),
+            (u16::MAX, 0, differs),
+            (0, 0, path),
+            (0, 1, differs),
+        ] {
+            let parent = seq(rec(FREED_DIR, &[name(5, WIN32, "g")]), sequence);
+            assert_eq!(
+                child(FREED, reference, parent),
+                want,
+                "{reference} {sequence}"
+            );
+        }
+        let damaged = rec(FREED_DIR, &[resident(TYPE_FILE_NAME, 0, &[], &[0; 8])]);
+        let mut extension = rec(FREED_DIR, &[name(5, WIN32, "g")]);
+        extension[0x20] = 6;
+        for (parent, why) in [(damaged, "refused"), (extension, "not in use")] {
+            assert_eq!(
+                child(FREED, 0, parent),
+                format!("8 deleted f none orphan({why} r7) f")
+            );
+        }
+    }
+
+    #[test]
+    fn a_parent_in_use_needs_the_exact_sequence_for_a_deleted_name() {
+        let parent = seq(rec(DIR, &[name(5, WIN32, "g")]), 4);
+        assert_eq!(
+            child(FREED, 3, parent.clone()),
+            "8 deleted f none orphan(sequence differs r7) f"
+        );
+        assert_eq!(child(FREED, 4, parent), "8 deleted f none /g/f");
+    }
+
+    #[test]
+    fn a_live_child_of_a_freed_directory_is_an_orphan() {
+        let parent = seq(rec(FREED_DIR, &[name(5, WIN32, "g")]), 4);
+        assert_eq!(child(FILE, 3, parent), "8 f none orphan(not in use r7) f");
+    }
+
+    #[test]
+    fn a_freed_root_orphans_and_is_counted_once() {
+        let damaged = resident(TYPE_FILE_NAME, 0, &[], &[0; 8]);
+        for (attributes, why, list, refused, unusable) in [
+            (vec![], "not in use", 0, 0, 1),
+            (vec![list_attribute()], "not in use", 1, 0, 0),
+            (vec![damaged], "refused", 0, 1, 0),
+        ] {
+            let (lines, summary) = run(&[
+                (ROOT, rec(FREED_DIR, &attributes)),
+                (6, rec(FREED, &[name(ROOT, WIN32, "f")])),
+            ]);
+            let want = format!("6 deleted f none orphan({why} r5) f");
+            assert!(lines.contains(&want), "{lines:?}");
+            assert_eq!(
+                (
+                    summary.attribute_list,
+                    summary.refused,
+                    summary.root_unusable
+                ),
+                (list, refused, unusable)
+            );
+            assert_eq!(summary.orphans, 0);
+        }
+    }
+
+    #[test]
+    fn a_live_and_a_deleted_name_resolve_one_reference_apart() {
+        for (first, second) in [(FILE, FREED), (FREED, FILE)] {
+            let file = |flags| rec(flags, &[name(7, WIN32, "f")]);
+            let (lines, _) = run(&[
+                (7, rec(FREED_DIR, &[name(5, WIN32, "g")])),
+                (8, file(first)),
+                (9, file(second)),
+            ]);
+            let want = |number, flags| match flags {
+                FILE => format!("{number} f none orphan(not in use r7) f"),
+                _ => format!("{number} deleted f none /g/f"),
+            };
+            assert_eq!(lines[1..], [want(8, first), want(9, second)]);
+        }
+    }
+
+    #[test]
+    fn a_deleted_path_crosses_two_freed_directories() {
+        let (lines, _) = run(&[
+            (6, seq(rec(FREED_DIR, &[name(5, WIN32, "a")]), 2)),
+            (7, seq(rec(FREED_DIR, &[name_at(6, 1, "b")]), 2)),
+            (8, rec(FREED, &[name_at(7, 1, "f")])),
+        ]);
+        assert_eq!(
+            lines,
+            [
+                "6 deleted d - /a",
+                "7 deleted d - /a/b",
+                "8 deleted f none /a/b/f"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_deleted_records_streams_are_listed_with_and_without_a_name() {
+        let pair = [name(5, DOS, "LONGNA~1"), name(5, WIN32, "long name")];
+        let (lines, summary) = run(&[
+            (
+                6,
+                rec(FREED, &[pair[0].clone(), pair[1].clone(), stream("s", 4)]),
+            ),
+            (7, rec(FREED, &[stream("t", 2)])),
+        ]);
+        assert_eq!(
+            lines,
+            [
+                "6 deleted f none /long name",
+                "6 deleted s 4 s",
+                "7 deleted s 2 t"
+            ]
+        );
+        // The one nameless record is `$MFT`'s own, which is in use.
+        assert_eq!((summary.not_in_use, summary.nameless), (2, 1));
+    }
+
+    #[test]
+    fn a_freed_record_with_a_list_and_no_name_is_counted() {
+        let (lines, summary) = run(&[(6, rec(FREED, &[list_attribute()]))]);
+        assert_eq!(lines, ["6 counted has an $ATTRIBUTE_LIST"]);
+        assert_eq!((summary.attribute_list, summary.not_in_use), (1, 1));
+    }
+
+    #[test]
+    fn a_freed_record_that_does_not_parse_is_refused_and_not_in_use() {
+        let damaged = resident(TYPE_FILE_NAME, 0, &[], &[0; 8]);
+        let (lines, summary) = run(&[(6, rec(FREED, &[damaged]))]);
+        assert_eq!(lines, ["6 counted refused: $FILE_NAME is under 66 bytes"]);
+        assert_eq!((summary.refused, summary.not_in_use), (1, 1));
+    }
+
+    #[test]
+    fn a_freed_extension_or_empty_record_gives_no_line() {
+        let mut extension = rec(FREED, &[name(5, WIN32, "e")]);
+        extension[0x20] = 6;
+        let (lines, summary) = run(&[(6, extension), (7, rec(FREED, &[]))]);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(
+            summary,
+            ListSummary {
+                not_in_use: 2,
+                unused: 12,
+                // `$MFT`'s own record.
+                nameless: 1,
+                ..ListSummary::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_loop_through_freed_directories_is_bounded_by_depth_and_reads() {
+        let dir = |flags, parent, text| rec(flags, &[name(parent, WIN32, text)]);
+        let (lines, summary) = run(&[(6, dir(FREED_DIR, 7, "a")), (7, dir(FREED_DIR, 6, "b"))]);
+        assert_eq!(summary.orphans, 0);
+        for line in &lines {
+            assert!(
+                line.contains("orphan(deeper than the depth bound"),
+                "{lines:?}"
+            );
+        }
+        // One freed and one live directory, walked for the deleted name.
+        let limits = ListLimits {
+            parent_reads: 10,
+            ..ListLimits::new(128)
+        };
+        let records = [(6, dir(FREED_DIR, 7, "a")), (7, dir(DIR, 6, "b"))];
+        let (lines, summary) = run_limited(16, &records, limits);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(
+            summary.stopped,
+            Some(("the bound on parent records read", 6))
+        );
+    }
+
+    #[test]
+    fn a_freed_record_the_read_bound_stops_is_only_not_visited() {
+        let limits = ListLimits {
+            parent_reads: 0,
+            ..ListLimits::new(128)
+        };
+        let records = [(6, rec(FREED, &[name(5, WIN32, "f")]))];
+        let (_, summary) = run_limited(16, &records, limits);
+        assert_eq!((summary.not_in_use, summary.not_visited), (0, 10));
     }
 
     #[test]

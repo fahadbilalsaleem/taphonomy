@@ -17,9 +17,9 @@
 //! deleted file in two phases, and with `--recover` recovers those that meet
 //! ADR-0022's conditions. On an NTFS volume it parses the boot sector,
 //! checks it against the extent and reports the geometry (ADR-0032), reads
-//! the `$MFT` (ADR-0033) and lists the live files, directories and named
-//! streams; deleted files are not assessed, and the volume keeps a gap
-//! (ADR-0034).
+//! the `$MFT` (ADR-0033) and lists the files, directories and named
+//! streams, live (ADR-0034) and deleted (ADR-0035); deleted files are not
+//! assessed, and the volume keeps a gap.
 //!
 //! Recovery extracts to memory and reports a digest. With `--output` the
 //! same bytes are also written to a file in a directory the operator names,

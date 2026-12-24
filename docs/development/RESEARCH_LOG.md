@@ -955,3 +955,42 @@ holding a reference with sequence number 0.
 
 * Deleted records keep a parent reference whose record may have been used
   again: the same comparison decides whether their path is known.
+
+## 2026-12-24, NTFS: what freeing an MFT record changes in ntfs-3g
+
+### Objective
+
+Establish, before Taphonomy lists an NTFS volume's deleted files
+(`ADR-0035`), what a writer changes in a record when it frees it, so that a
+deleted file's reference to a deleted directory can be checked.
+
+### Sources
+
+* ntfs-3g 2022.10.3, `libntfs-3g/mft.c` (SHA-256
+  `65c8b939fcec6b115e7b3ac90b9d43711825653e996fc22c842b505c5893523b`),
+  GPL-2.0-or-later (header). Read, not copied.
+
+### Findings
+
+1. **Freeing clears the in-use flag and changes the sequence number**
+   (`ntfs_mft_record_free`): the number goes up by one, 65535 becomes 1,
+   and 0 stays 0.
+2. **The function touches no attribute of the record.**
+
+### Implications
+
+A reference to a directory that was deleted later names a sequence number one
+lower than the record now holds. `ADR-0035` Decision C accepts a freed parent
+only at that number. A record freed twice holds a higher one, and its earlier
+children are orphans.
+
+### Confidence
+
+High for what the named function does, read here. That other writers do the
+same is not established by a source: on NIST's images the paths rest on the
+same rule, and there is no true path to compare them with.
+
+### Follow-up
+
+* A volume on which Windows deleted a directory with files in it, with a
+  record of the paths.

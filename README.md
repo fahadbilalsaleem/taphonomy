@@ -163,10 +163,10 @@ about the evidence and also exits 0.
 Taphonomy is early, and deliberately narrow.
 
 * FAT12, FAT16, FAT32 and exFAT are analysed and recovered from. On NTFS
-  the live files, directories and named data streams are listed from the
-  `$MFT` (`ADR-0034`); deleted files are not assessed, so `coverage` is
-  never `complete`, and nothing is recovered from the volume. TexFAT is
-  identified and reported as unsupported.
+  the files, directories and named data streams are listed from the `$MFT`,
+  live (`ADR-0034`) and deleted (`ADR-0035`); deleted files are not
+  assessed, so `coverage` is never `complete`, and nothing is recovered from
+  the volume. TexFAT is identified and reported as unsupported.
 * It reads disk images, not physical devices, and only MBR and GPT
   partition tables with 512-byte sectors. A volume with no partition table
   is read when sector 0 is a FAT12, FAT16, FAT32 or exFAT boot record that

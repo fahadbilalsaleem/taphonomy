@@ -11,8 +11,8 @@ here is part of the release binary; this directory has its own
 - `exfat_reader`: drives the exFAT reader directly (live tree, bitmap
   check, claims) over each partition and over the whole image as one
   volume.
-- `ntfs_mft`: drives the NTFS boot sector, `$MFT` open, the live listing
-  (`ADR-0034`) and up to 64 records, their attributes and the run list of
+- `ntfs_mft`: drives the NTFS boot sector, `$MFT` open, the listing
+  (`ADR-0034`, `ADR-0035`) and up to 64 records, their attributes and the run list of
   each non-resident one, over each partition and over the whole image as
   one volume. Its mutator also
   rewrites the end-of-sector words of every `FILE` record

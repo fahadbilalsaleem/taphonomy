@@ -9,6 +9,16 @@ history.
 
 ### Added
 
+- An NTFS volume's deleted files are listed from its `$MFT` records that
+  are not in use, each line marked `deleted`, with names, size and named
+  streams (`ADR-0035`). Their content is not read or judged, so the volume
+  keeps the gap `NTFS deleted not assessed`. A deleted file's folders are
+  named as they are now. A record that is not in use is now parsed, so one
+  that does not parse or holds an `$ATTRIBUTE_LIST` is counted in
+  `NTFS records not listed`. `scripts/experiments/ntfs-list-check.py`
+  compares the deleted records with The Sleuth Kit's `istat` and `ils`, and
+  scores their paths against a truth table.
+
 - An NTFS volume's live files, directories and named data streams are
   listed from its `$MFT` records, with paths built from parent references
   (`ADR-0034`). The volume is counted as analysed and keeps one gap,

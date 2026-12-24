@@ -1095,9 +1095,11 @@ fn ntfs_line(item: &NtfsItem<'_>) -> String {
         Some(Size::Unknown) => "size unknown  ".to_string(),
         None => String::new(),
     };
-    let (record, kind, rest) = match *item {
+    let marked = |deleted| if deleted { "deleted " } else { "" };
+    let (record, mark, kind, rest) = match *item {
         NtfsItem::Name {
             record,
+            deleted,
             directory,
             size,
             name,
@@ -1121,17 +1123,23 @@ fn ntfs_line(item: &NtfsItem<'_>) -> String {
                 Err((why @ TOO_DEEP, _)) => format!("{why}  {name}"),
                 Err((why, parent)) => format!("parent r{parent} {why}  {name}"),
             };
-            (record, kind, format!("{}{place}", sized(size)))
+            let rest = format!("{}{place}", sized(size));
+            (record, marked(deleted), kind, rest)
         }
-        NtfsItem::Stream { record, size, name } => {
+        NtfsItem::Stream {
+            record,
+            deleted,
+            size,
+            name,
+        } => {
             let rest = format!("{}{}", sized(Some(size)), escaped_name(name));
-            (record, "stream", rest)
+            (record, marked(deleted), "stream", rest)
         }
         NtfsItem::Counted { record, reason } => {
             return format!("      r{record:<8} counted: {reason}");
         }
     };
-    format!("      r{record:<8} {kind:<16}  {rest}")
+    format!("      r{record:<8} {mark}{kind:<16}  {rest}")
 }
 
 /// An NTFS volume's own counts, each reason with its number.
@@ -1158,7 +1166,10 @@ fn print_ntfs_listed(out: &mut Report, listed: &ListSummary) {
     if let Some((bound, record)) = listed.stopped {
         say!(out, "    NTFS: listing stopped at record {record}: {bound}");
     }
-    say!(out, "    NTFS: deleted files not assessed");
+    say!(
+        out,
+        "    NTFS: deleted files listed, not assessed; a deleted file's folders are named as they are now"
+    );
 }
 
 /// Prints an NTFS volume's `$MFT`, which is read and checked (`ADR-0033`).
@@ -1886,15 +1897,34 @@ mod tests {
     fn ntfs_lines_end_with_the_evidence_text() {
         let text = |t: &str| t.encode_utf16().collect::<Vec<u16>>();
         let (name, parents) = (text("a b/"), [text("d")]);
-        let line = |directory, size, place| {
+        let named = |deleted, directory, size, place| {
             ntfs_line(&NtfsItem::Name {
                 record: 64,
+                deleted,
                 directory,
                 size,
                 name: &name,
                 place,
             })
         };
+        let line = |directory, size, place| named(false, directory, size, place);
+        assert_eq!(
+            named(true, false, Some(Size::Bytes(9)), Ok(&parents[..])),
+            "      r64       deleted file              9 bytes  /d/a b\\u{002F}"
+        );
+        assert_eq!(
+            named(true, true, None, Err(("not in use", 5))),
+            "      r64       deleted orphan directory  parent r5 not in use  a b\\u{002F}"
+        );
+        assert_eq!(
+            ntfs_line(&NtfsItem::Stream {
+                record: 9,
+                deleted: true,
+                size: Size::Bytes(3),
+                name: &name,
+            }),
+            "      r9        deleted stream            3 bytes  a b\\u{002F}"
+        );
         assert_eq!(
             line(false, Some(Size::Bytes(9)), Ok(&parents[..])),
             "      r64       file              9 bytes  /d/a b\\u{002F}"
@@ -1913,6 +1943,7 @@ mod tests {
         );
         let stream = NtfsItem::Stream {
             record: 9,
+            deleted: false,
             size: Size::Unknown,
             name: &name,
         };
