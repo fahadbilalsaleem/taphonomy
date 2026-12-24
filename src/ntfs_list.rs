@@ -1019,7 +1019,7 @@ mod tests {
     fn a_loop_through_freed_directories_is_bounded_by_depth_and_reads() {
         let dir = |flags, parent, text| rec(flags, &[name(parent, WIN32, text)]);
         let (lines, summary) = run(&[(6, dir(FREED_DIR, 7, "a")), (7, dir(FREED_DIR, 6, "b"))]);
-        assert_eq!(summary.orphans, 0);
+        assert_eq!((summary.orphans, lines.len()), (0, 2), "{lines:?}");
         for line in &lines {
             assert!(
                 line.contains("orphan(deeper than the depth bound"),
