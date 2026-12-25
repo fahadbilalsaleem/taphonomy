@@ -7,6 +7,13 @@ history.
 
 ## Unreleased
 
+### Changed
+
+- The bound on the runs compared for deleted NTFS files is four times what it
+  was, 8,388,608 for one volume (`ntfs_recovery::MAX_CLAIM_RUNS`): past it no
+  file with clusters is recovered, and a well-used drive of some millions of
+  files could reach the old one.
+
 ### Added
 
 - An NTFS record with an `$ATTRIBUTE_LIST` is listed with the names, streams

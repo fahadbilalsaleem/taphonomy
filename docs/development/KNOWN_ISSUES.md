@@ -711,6 +711,11 @@ whatever its records hold.
 * A freed parent is accepted only at the sequence that one freeing leaves.
 * An extension record gets no lines of its own. A record with no name, in it
   or in its extension records, lists only its named streams.
+* The runs compared on one volume, those of its deleted files and those of
+  live ones in clusters `$Bitmap` calls free, are bounded at 8,388,608, a
+  bound of the project's own. Past it no deleted file with clusters of its own
+  is recovered on that volume; each is reported as not assessed, with the
+  reason.
 * The bounds on records, parent records read and depth are the project's
   own; the first two end the listing and say so.
 * Compared with `fls` on NIST's NTFS images and on volumes written through

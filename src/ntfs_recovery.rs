@@ -37,8 +37,10 @@ use crate::ntfs_record::{
 };
 use crate::ntfs_runs::{DataRun, RunError, decode_runs};
 
-/// The most cluster runs kept as claims for one volume. The project's choice.
-pub const MAX_CLAIM_RUNS: usize = 1 << 21;
+/// The most cluster runs kept as claims for one volume. The project's choice:
+/// past it no stream with clusters is recovered, so it lies above what a
+/// drive of some millions of files holds, and still bounds the memory.
+pub const MAX_CLAIM_RUNS: usize = 1 << 23;
 
 /// The most `$Bitmap` bytes examined and read for one volume: two passes
 /// over the largest volume whose clusters are numbered in 32 bits, and as
