@@ -215,7 +215,27 @@ pub struct MftRecord {
 impl MftRecord {
     /// Checks `bytes`, one record read from the `$MFT`, and puts back the
     /// bytes its update sequence array protects.
-    pub fn parse(number: u64, mut bytes: Vec<u8>) -> Result<Self, RecordError> {
+    pub fn parse(number: u64, bytes: Vec<u8>) -> Result<Self, RecordError> {
+        Self::parse_anywhere(number, bytes)?.placed()
+    }
+
+    /// The record itself, or an error if it states another record's number.
+    pub(crate) fn placed(self) -> Result<Self, RecordError> {
+        match self.misplaced() {
+            Some(stated) => Err(RecordError::Number { stated }),
+            None => Ok(self),
+        }
+    }
+
+    /// The number the record states, if it is another record's.
+    pub(crate) fn misplaced(&self) -> Option<u32> {
+        self.header
+            .stated_number
+            .filter(|&stated| stated != 0 && u64::from(stated) != self.number)
+    }
+
+    /// As [`Self::parse`], but whatever number the record states.
+    pub(crate) fn parse_anywhere(number: u64, mut bytes: Vec<u8>) -> Result<Self, RecordError> {
         let len = bytes.len();
         if !(MIN_RECORD_BYTES..=MAX_RECORD_BYTES).contains(&(len as u64)) || !len.is_power_of_two()
         {
@@ -287,13 +307,6 @@ impl MftRecord {
         }
 
         let stated_number = (usa >= NUMBER_FIELD_END).then(|| le_u32(&bytes, 0x2C));
-        if let Some(stated) = stated_number
-            && stated != 0
-            && u64::from(stated) != number
-        {
-            return Err(RecordError::Number { stated });
-        }
-
         let base = le_u64(&bytes, 0x20);
         let header = RecordHeader {
             lsn: le_u64(&bytes, 8),
@@ -329,6 +342,19 @@ impl MftRecord {
         }
     }
 
+    /// Whether it has `name`, in UTF-16LE.
+    pub(crate) fn has_name(&self, name: &[u8]) -> bool {
+        self.attributes().map_while(Result::ok).any(|a| {
+            matches!(a.body, Body::Resident { value }
+                if a.type_code == TYPE_FILE_NAME && value.get(66..) == Some(name))
+        })
+    }
+
+    /// Whether the two hold the same bytes, wherever they lie.
+    pub(crate) fn is_copy_of(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+
     /// Every run list the record still holds, for the clusters it may claim,
     /// never for a file's content: a refused attribute does not hide those
     /// after it, and its own list is taken from where its header says. `false`
@@ -353,11 +379,11 @@ impl MftRecord {
                     end_vcn: stream.end_vcn,
                     bytes: stream.run_list,
                 }),
-                Ok(Body::Resident { .. }) => {}
-                Err(_) => {
+                // Where a resident header has its value's offset, one that is
+                // not resident has a zero: the flag may be what is wrong.
+                Ok(Body::Resident { .. }) if le_u16(a, 0x14) != 0 => {}
+                _ => {
                     whole = false;
-                    // Where a resident header has its value's offset, one that
-                    // is not resident has a zero: the flag may be what is wrong.
                     if a.len() > NON_RESIDENT_HEADER
                         && (a[8] != 0 || le_u16(a, 0x14) == 0)
                         && let Some(bytes) = a.get(usize::from(le_u16(a, 0x20))..)
@@ -575,13 +601,17 @@ fn parse_attribute(a: &[u8], type_code: u32) -> Result<Attribute<'_>, AttributeE
                     ..n
                 })
             }
-            // So does the value.
-            resident => {
+            // So does the value. A $DATA is refused, as its content; any other
+            // holds nothing, so that it does not cost the record its $DATA.
+            Body::Resident { value } => {
                 let value_at = usize::from(le_u16(a, 0x14));
-                if value_at < contents_at {
+                let inside = value_at < contents_at;
+                if inside && type_code == TYPE_DATA {
                     return Err(outside("value is outside it", value_at));
                 }
-                resident
+                Body::Resident {
+                    value: if inside { &[] } else { value },
+                }
             }
         },
     })
@@ -1048,14 +1078,22 @@ pub(crate) mod tests {
         assert_eq!(attr_why(value_at), Some("value is outside it"));
         // Inside the header, as a non-resident attribute whose flag was lost
         // reads, or inside the name.
-        let named = resident(0x80, 0, &[b'n', 0], &[]);
-        for (a, at) in [(res(), 0u16), (res(), 0x17), (named, 0x19)] {
-            let inside = walk(a, |a| {
-                a[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
-                a[0x14..0x16].copy_from_slice(&at.to_le_bytes());
-            });
+        let content = |name: &[u8]| resident(0x80, 0, name, &[]);
+        for (a, at) in [
+            (content(&[]), 0),
+            (content(&[]), 0x17),
+            (content(b"n\0"), 0x19),
+        ] {
+            let inside = walk(a, |a| a[0x14] = at);
             assert_eq!(attr_why(inside), Some("value is outside it"));
         }
+        // Any other then holds nothing, and what follows it is still read.
+        let mut other = res();
+        other[0x14] = 0x10;
+        let r = parse(record(1024, 1, &[other, nonres()])).unwrap();
+        let bodies: Vec<_> = r.attributes().map(|a| a.unwrap().body).collect();
+        assert_eq!(bodies[0], Body::Resident { value: &[] });
+        assert_eq!(bodies.len(), 2);
     }
 
     #[test]

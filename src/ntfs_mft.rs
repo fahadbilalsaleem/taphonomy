@@ -249,7 +249,8 @@ impl Mft {
         reader
             .read_exact_at(at, &mut bytes)
             .map_err(E::Unreadable)?;
-        let record = MftRecord::parse(0, bytes).map_err(E::Record)?;
+        // Whatever number it states: its run list is checked to start here.
+        let record = MftRecord::parse_anywhere(0, bytes).map_err(E::Record)?;
 
         if !record.header.in_use() {
             return Err(E::NotInUse);
@@ -483,7 +484,8 @@ impl Mft {
         limit: usize,
     ) -> Result<Vec<DataRun>, &'static str> {
         use ReadRecordError as E;
-        let record = self.read_record(reader, number).map_err(|e| match e {
+        // Whatever number it states: what it holds is checked below.
+        let record = self.read_anywhere(reader, number).map_err(|e| match e {
             E::OutOfRange { .. } | E::NotMapped { .. } => "its record is outside the part mapped",
             E::Unreadable(_) => "its record could not be read",
             _ => "its record is not a readable record",
@@ -565,6 +567,32 @@ impl Mft {
         reader: &mut R,
         number: u64,
     ) -> Result<MftRecord, ReadRecordError> {
+        self.read_anywhere(reader, number)?
+            .placed()
+            .map_err(ReadRecordError::Record)
+    }
+
+    /// As [`Self::read_record`], for a record known by its `name`: one that
+    /// states another number may be another file's, but not if it has the name.
+    pub(crate) fn read_named<R: EvidenceReader>(
+        &self,
+        reader: &mut R,
+        number: u64,
+        name: &[u8],
+    ) -> Result<MftRecord, ReadRecordError> {
+        let record = self.read_anywhere(reader, number)?;
+        if record.has_name(name) {
+            return Ok(record);
+        }
+        record.placed().map_err(ReadRecordError::Record)
+    }
+
+    /// As [`Self::read_record`], but whatever number the record states.
+    pub(crate) fn read_anywhere<R: EvidenceReader>(
+        &self,
+        reader: &mut R,
+        number: u64,
+    ) -> Result<MftRecord, ReadRecordError> {
         use ReadRecordError as E;
         if number >= self.record_count {
             return Err(E::OutOfRange {
@@ -602,7 +630,7 @@ impl Mft {
             RunsReadError::Offset => E::Offset,
             RunsReadError::Unreadable(e) => E::Unreadable(e),
         })?;
-        MftRecord::parse(number, bytes).map_err(E::Record)
+        MftRecord::parse_anywhere(number, bytes).map_err(E::Record)
     }
 }
 
@@ -741,6 +769,13 @@ pub(crate) mod tests {
 
     fn open_record0(record0: Vec<u8>) -> Result<Mft, MftOpenError> {
         open(&mut image(&[(4, &record0)]))
+    }
+
+    #[test]
+    fn a_wrong_number_in_record_0_does_not_cost_the_volume() {
+        let mut record0 = mft_record(data(1, 4));
+        record0[0x2C] = 9;
+        assert!(open_record0(record0).is_ok());
     }
 
     #[test]
@@ -1240,6 +1275,15 @@ pub(crate) mod tests {
             (3, 3, 12)
         );
         assert!(mft.read_record(&mut image, 11).is_ok());
+    }
+
+    #[test]
+    fn a_wrong_number_in_a_pieces_record_does_not_end_the_map() {
+        let mut holder = extension(1, 1, BASE, &[piece((1, 1), &[run(1, Some(6))])]);
+        holder[0x2C] = 9;
+        let list = resident_list(&[entry(0, 0, SEQUENCE), entry(1, 1, 1)]);
+        let summary = open(&mut split(list, 2, holder)).unwrap().summary();
+        assert_eq!((summary.broken, summary.mapped_count), (None, 8));
     }
 
     /// One record holding two pieces counts once.

@@ -617,14 +617,19 @@ whatever its records hold.
 * Where the log sequence number is 0, as ntfs-3g leaves it, the change
   time decides alone, and a clock set back between two files can give the
   older one the later one's clusters.
-* A freed record that cannot be read may hide a rival; the report counts such
-  records (`NTFS claims`). On a volume whose `$MFT` is damaged a recovered
-  file can then hold a later file's bytes. Of a run list that is refused, the
-  runs before the fault are still claims, right or not, so a file whose own
-  record is sound can be refused for them.
+* A freed record that cannot be read may hide a rival, and so may one read
+  only in part; the report counts such records (`NTFS claims`). On a volume
+  whose `$MFT` is damaged a recovered file can then hold a later file's bytes,
+  also where the lost run list is still in the record: nothing is read of a
+  record whose header is damaged, nor past an attribute whose length is. Of a
+  run list that is refused, the runs before the fault are still claims, right
+  or not, so a file whose own record is sound can be refused for them.
 * A record that states another record's number is refused as damaged
-  (`ADR-0033`, Appendix B). One that states 0 is not, so a copy of record 0
-  written over another record is not seen.
+  (`ADR-0033`, Appendix B); its clusters still count as taken. If it is a
+  folder's, other than the root's, what lies below it is listed as an orphan;
+  its deleted files are recovered all the same. One that
+  states 0 is not refused, so a copy of record 0 written over another record
+  is not seen, nor that the claims of the record under it are gone.
 * A stream whose clusters hold only zeros is refused with `--recover`, since
   a trimmed drive returns zeros for freed clusters. A file that was written
   with nothing but zeros is refused with them, and a file of which only some
@@ -706,7 +711,8 @@ whatever its records hold.
   with the reason.
 * NTFS keeps no checksum of a record: a bit changed in a name, or in the
   content of a small file held in its record, is listed or recovered as it
-  is. The name in the folder's index is not compared.
+  is, and one changed in a change time can give an older file the clusters of
+  a later one. The name in the folder's index is not compared.
 * No time is printed, and no live file's content is read.
 * A deleted file's listing line shows what its records still hold; the
   `content` line says whether it is recovered. ntfs-3g empties an extension

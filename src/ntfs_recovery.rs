@@ -55,6 +55,8 @@ pub const HOLE_ALLOWANCE: u64 = 1 << 30;
 const BITMAP_RECORD: u64 = 6;
 const TYPE_STANDARD_INFORMATION: u32 = 0x10;
 const TYPE_REPARSE_POINT: u32 = 0xC0;
+/// `$Bitmap` in UTF-16, as its `$FILE_NAME` holds it from byte 66.
+const BITMAP_NAME: &[u8] = b"$\0B\0i\0t\0m\0a\0p\0";
 
 /// The bytes read at a time, of `$Bitmap` and of content.
 const PIECE: usize = 64 * 1024;
@@ -437,7 +439,7 @@ impl Bitmap {
         volume: Volume,
         limit: u64,
     ) -> Option<Self> {
-        let record = mft.read_record(reader, BITMAP_RECORD).ok()?;
+        let record = mft.read_named(reader, BITMAP_RECORD, BITMAP_NAME).ok()?;
         if !record.header.in_use() || record.header.base.is_some() {
             return None;
         }
@@ -727,7 +729,7 @@ impl Recovery {
         let map = mft.summary();
         let count = map.record_count;
         for number in 0..count.min(limits.records).min(map.mapped_count) {
-            let record = match mft.read_record(reader, number) {
+            let record = match mft.read_anywhere(reader, number) {
                 Ok(record) => record,
                 Err(
                     ReadRecordError::Unwritten { .. }
@@ -738,7 +740,16 @@ impl Recovery {
                     continue;
                 }
             };
-            if !self.claim(reader, mft, &record, limits.claim_runs, claims, extensions)? {
+            // One that lies in another's place is no file, but its clusters are
+            // still taken, unless it copies a record that claims them itself.
+            let misplaced = record.misplaced();
+            let copy = misplaced.is_some_and(|stated| {
+                mft.read_record(reader, u64::from(stated))
+                    .is_ok_and(|own| own.is_copy_of(&record))
+            });
+            let whole =
+                copy || self.claim(reader, mft, &record, limits.claim_runs, claims, extensions)?;
+            if misplaced.is_some() || !whole {
                 self.unread += 1;
             }
         }
@@ -1652,6 +1663,8 @@ pub(crate) mod tests {
             vec![changed(20), edited(one(100), 8, 0)],
             vec![changed(20), edited(one(100), 9, 200)],
             vec![changed(20), edited(one(100), 0x3F, 0x40)],
+            // A folder's index, its flag lost.
+            vec![changed(20), edited(edited(one(100), 0, 0xA0), 8, 0)],
         ];
         for (case, attributes) in cases.into_iter().enumerate() {
             let mut image = later(attributes);
@@ -1672,9 +1685,70 @@ pub(crate) mod tests {
         value[0x30..0x33].copy_from_slice(&[0x11, 1, 100]);
         let mut damaged = resident(0x50, 1, &[], &value);
         damaged[0x14] = 0x10;
-        let mut image = later(vec![changed(20), damaged]);
+        let mut past = damaged.clone();
+        past[0x15] = 1;
+        for (damaged, unread) in [(damaged, 0), (past, 1)] {
+            let mut image = later(vec![changed(20), damaged]);
+            assert!(matches!(verdict(&mut image, 8), Verdict::Recover { .. }));
+            assert_eq!(recovery(&mut image, limits()).0.unread(), unread);
+        }
+    }
+
+    #[test]
+    fn a_record_in_another_place_claims_unless_its_own_is_there() {
+        let stating = |mut record: Vec<u8>, number: u8| {
+            record[0x2C] = number;
+            record
+        };
+        let old = stating(rec(FREED, &[changed(10), one(100)]), 8);
+        let new = stating(rec(FREED, &[changed(20), one(100)]), 12);
+        // Its own place holds nothing: nothing else tells of the later file.
+        let mut image = volume(&[(8, old.clone()), (9, new)], &[]);
+        assert_eq!(verdict(&mut image, 8), claimed(ConditionTwo::Later));
+        assert_eq!(recovery(&mut image, limits()).0.unread(), 1);
+        // Its own place holds another record.
+        let other = stating(rec(FREED, &[changed(20), one(100)]), 8);
+        let mut image = volume(&[(8, old.clone()), (9, other)], &[]);
+        assert_eq!(verdict(&mut image, 8), claimed(ConditionTwo::Later));
+        // A copy is no rival to the record it copies.
+        let mut image = volume(&[(8, old.clone()), (9, old)], &[]);
         assert!(matches!(verdict(&mut image, 8), Verdict::Recover { .. }));
         assert_eq!(recovery(&mut image, limits()).0.unread(), 1);
+    }
+
+    #[test]
+    fn a_change_time_that_cannot_be_read_orders_nothing() {
+        let mut time = changed(5);
+        time[0x14] = 0x10;
+        let mut image = later(vec![time, one(100)]);
+        assert_eq!(verdict(&mut image, 8), claimed(ConditionTwo::Unordered));
+    }
+
+    #[test]
+    fn a_bitmap_record_that_states_another_number_is_used_only_by_its_name() {
+        for (name, used) in [(BITMAP_NAME, true), (&b"$\0B\0a\0d\0C\0l\0u\0"[..], false)] {
+            let value = [&[0; 66][..], name].concat();
+            let run = extents("", &[(1, Some(BITMAP_AT))], 512, 512);
+            let mut bitmap = rec(FLAG_IN_USE, &[resident(0x30, 1, &[], &value), run]);
+            bitmap[0x2C] = 9;
+            let old = rec(FREED, &[changed(10), one(100)]);
+            let mut image = volume(&[(6, bitmap), (8, old)], &[]);
+            let verdict = verdict(&mut image, 8);
+            assert_eq!(matches!(verdict, Verdict::Recover { .. }), used);
+        }
+    }
+
+    #[test]
+    fn a_damaged_attribute_of_the_bitmap_does_not_cost_the_volume() {
+        let mut time = changed(1);
+        time[0x14] = 0x10;
+        let run = extents("", &[(1, Some(BITMAP_AT))], 512, 512);
+        let records = [
+            (6, rec(FLAG_IN_USE, &[time, run])),
+            (8, rec(FREED, &[changed(10), one(100)])),
+        ];
+        let mut image = volume(&records, &[]);
+        assert!(matches!(verdict(&mut image, 8), Verdict::Recover { .. }));
     }
 
     #[test]

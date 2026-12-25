@@ -26,6 +26,8 @@ pub const MAX_PARENT_READS: u64 = 1 << 26;
 
 /// The root directory's record number.
 const ROOT: u64 = 5;
+/// The root's own name, `.` in UTF-16LE, which no other file may have.
+const ROOT_NAME: &[u8] = b".\0";
 
 /// The fixed part of a `$FILE_NAME` value, before the name.
 const FILE_NAME_FIXED: usize = 66;
@@ -362,7 +364,14 @@ fn load<R: EvidenceReader>(
     number: u64,
     freed: bool,
 ) -> Result<(MftRecord, Parsed), Unloaded> {
-    let record = mft.read_record(reader, number).map_err(|e| match e {
+    loaded(mft.read_record(reader, number), freed)
+}
+
+fn loaded(
+    read: Result<MftRecord, ReadRecordError>,
+    freed: bool,
+) -> Result<(MftRecord, Parsed), Unloaded> {
+    let record = read.map_err(|e| match e {
         ReadRecordError::Unwritten { .. } => Unloaded::Unwritten,
         ReadRecordError::Record(RecordError::Unused) => Unloaded::Unused,
         ReadRecordError::Record(e) => Unloaded::Refused {
@@ -445,7 +454,12 @@ impl Paths<'_> {
                 return None;
             }
             self.reads += 1;
-            let (record, mut parsed) = match load(reader, mft, number, deleted) {
+            let read = if number == ROOT {
+                mft.read_named(reader, number, ROOT_NAME)
+            } else {
+                mft.read_record(reader, number)
+            };
+            let (record, mut parsed) = match loaded(read, deleted) {
                 Ok(loaded) => loaded,
                 Err(Unloaded::Unwritten | Unloaded::Unused) => return fail("unused"),
                 Err(Unloaded::NotRead(_)) => return fail("not read"),
@@ -1580,6 +1594,18 @@ mod tests {
         let (lines, summary) = run_limited(16, &[], limits);
         assert!(lines.is_empty(), "{lines:?}");
         assert_eq!((summary.not_visited, summary.root_unusable), (13, 0));
+    }
+
+    /// It is counted as refused; the paths end at it if it has its own name.
+    #[test]
+    fn a_root_that_states_another_number_is_known_by_its_name() {
+        for (own, listed) in [(".", "6 f none /f"), ("d", "6 f none orphan(refused r5) f")] {
+            let mut root = rec(DIR, &[name(ROOT, 3, own)]);
+            root[0x2C] = 9;
+            let (lines, summary) = run(&[(ROOT, root), (6, rec(FILE, &[name(5, WIN32, "f")]))]);
+            assert!(lines.contains(&listed.to_string()), "{lines:?}");
+            assert_eq!(summary.refused, 1);
+        }
     }
 
     /// `$MFT`'s list names no piece after record 0's, which maps 8 of 12

@@ -155,6 +155,18 @@ also find a copy of record 0 written over another record. It is left out:
 Decision B does not call a field left 0 damage, and no volume measured
 settles whether every writer fills it.
 
+**Corrected the same day.** The refusal as first made hid what the refused
+record itself names: with four bytes changed in one record, 200 older files
+were written with its file's bytes. The record is still no file and is still
+counted, but its clusters are claimed, with its own keys, unless it is a copy
+of the record whose number it states, which claims them itself. Record 0 is
+read whatever number it states: its run list is already checked to start
+where the boot sector says `$MFT` does. So is record 6, if it has the name
+`$Bitmap`, the root folder, if it has the name `.`, and a record with a
+further piece of `$MFT`, which is believed on its own evidence (`ADR-0041`).
+Any other folder has no such evidence: what lies below it is listed as an
+orphan, with the reason, and is recovered as before.
+
 **Unchanged by it:** what is listed and recovered on those 75 images.
 
 **Not measured:** a volume made by Windows 2000 and used by a later
@@ -174,3 +186,9 @@ delegated on 2026-11-13 and restated on 2026-12-25.
 **Measured** with a separate reader that is not in the repository: no
 attribute of any record on NIST's 24 NTFS images or on 51 volumes made with
 ntfs-3g has its value or its run list there.
+
+**Corrected the same day.** The refusal as first made ended the walk over the
+record's attributes, so one bit in another attribute of `$MFT`'s or
+`$Bitmap`'s own record cost the whole volume. Only a `$DATA` is refused now;
+any other attribute whose value starts there is read as holding nothing. A
+change time in one is then unknown, which orders nothing.
