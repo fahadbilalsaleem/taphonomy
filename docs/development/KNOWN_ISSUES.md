@@ -617,9 +617,11 @@ whatever its records hold.
 * Where the log sequence number is 0, as ntfs-3g leaves it, the change
   time decides alone, and a clock set back between two files can give the
   older one the later one's clusters.
-* A freed record or run list that cannot be read may hide a rival; the
-  report counts such records (`NTFS claims`). On a volume whose `$MFT` is
-  damaged a recovered file can then hold a later file's bytes.
+* A freed record that cannot be read may hide a rival; the report counts such
+  records (`NTFS claims`). On a volume whose `$MFT` is damaged a recovered
+  file can then hold a later file's bytes. Of a run list that is refused, the
+  runs before the fault are still claims, right or not, so a file whose own
+  record is sound can be refused for them.
 * A record that states another record's number is refused as damaged
   (`ADR-0033`, Appendix B). One that states 0 is not, so a copy of record 0
   written over another record is not seen.
@@ -702,6 +704,9 @@ whatever its records hold.
 * No directory index is read. A path is built from each name's parent
   reference; a name whose path cannot be built is printed as an orphan
   with the reason.
+* NTFS keeps no checksum of a record: a bit changed in a name, or in the
+  content of a small file held in its record, is listed or recovered as it
+  is. The name in the folder's index is not compared.
 * No time is printed, and no live file's content is read.
 * A deleted file's listing line shows what its records still hold; the
   `content` line says whether it is recovered. ntfs-3g empties an extension
@@ -714,7 +719,8 @@ whatever its records hold.
   moved after the deletion gives the file the folder's present name.
 * A freed parent is accepted only at the sequence that one freeing leaves.
 * An extension record gets no lines of its own. A record with no name, in it
-  or in its extension records, lists only its named streams.
+  or in its extension records, lists only its named streams; if it was
+  deleted, its unnamed stream is still recovered, without a path.
 * The runs compared on one volume, those of its deleted files and those of
   live ones in clusters `$Bitmap` calls free, are bounded at 8,388,608, a
   bound of the project's own. Past it no deleted file with clusters of its own

@@ -35,7 +35,7 @@ use crate::ntfs_record::{
     ATTRIBUTE_COMPRESSED, ATTRIBUTE_ENCRYPTED, Body, MftRecord, NonResident, RecordError,
     TYPE_ATTRIBUTE_LIST, TYPE_DATA, TYPE_FILE_NAME,
 };
-use crate::ntfs_runs::{DataRun, RunError, decode_runs};
+use crate::ntfs_runs::{DataRun, RunError, decode_runs, decode_runs_into};
 
 /// The most cluster runs kept as claims for one volume. The project's choice:
 /// past it no stream with clusters is recovered, so it lies above what a
@@ -788,18 +788,20 @@ impl Recovery {
             }
             extensions.pairs.push((number, record.number));
         }
-        let mut whole = true;
-        for (place, attribute) in record.attributes().enumerate() {
-            let Ok(attribute) = attribute else {
-                return Ok(false);
-            };
-            let Body::NonResident(stream) = attribute.body else {
-                continue;
-            };
-            let Ok(runs) = runs_of(&stream, volume) else {
-                whole = false;
-                continue;
-            };
+        // What a damaged record still names is claimed: a file that lost its
+        // clusters to this one is not given this one's bytes.
+        let (lists, mut whole) = record.run_lists();
+        for list in lists {
+            let mut runs = Vec::new();
+            whole &= decode_runs_into(
+                &mut runs,
+                list.bytes,
+                list.start_vcn,
+                list.end_vcn,
+                volume.clusters,
+                MAX_MFT_RUNS,
+            )
+            .is_ok();
             let owner = claims.owners.len() as u32;
             let before = claims.runs.len();
             let mut add = |first: u64, length: u64| {
@@ -829,7 +831,7 @@ impl Recovery {
             if claims.runs.len() == before {
                 continue;
             }
-            claims.owners.push((record.number, place));
+            claims.owners.push((record.number, list.place));
             claims
                 .by_time
                 .push(keys.map_or_else(untimed, |(time, _)| keyed(time)));
@@ -1602,12 +1604,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_a_damaged_run_list_still_names_is_claimed() {
+        // The later file's list holds a cluster more than its attribute says,
+        // or a second run past the volume.
+        let mut longer = extents("", &[(1, Some(100)), (1, Some(200))], CLUSTER, CLUSTER);
+        let mut past = one(100);
+        longer[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
+        let run_at = usize::from(u16::from_le_bytes([past[0x20], past[0x21]]));
+        let end = list(&[run(1, Some(100)), run(1, Some(CLUSTERS as i64))]);
+        past.truncate(run_at);
+        past.extend(&end);
+        past.resize(past.len().next_multiple_of(8), 0);
+        let length = past.len() as u32;
+        past[4..8].copy_from_slice(&length.to_le_bytes());
+        for damaged in [longer, past] {
+            let mut image = later(vec![changed(20), damaged]);
+            assert_eq!(verdict(&mut image, 8), claimed(ConditionTwo::Later));
+            assert!(matches!(
+                verdict(&mut image, 9),
+                Verdict::Refused(Refusal::RunList(_))
+            ));
+            assert_eq!(recovery(&mut image, limits()).0.unread(), 1);
+        }
+    }
+
+    /// An older freed file on cluster 100, and a later one of `attributes`.
+    fn later(attributes: Vec<Vec<u8>>) -> MemoryImage {
+        let records = [
+            (8, rec(FREED, &[changed(10), one(100)])),
+            (9, rec(FREED, &attributes)),
+        ];
+        volume(&records, &[])
+    }
+
+    #[test]
+    fn a_damaged_attribute_hides_no_claim() {
+        let edited = |mut a: Vec<u8>, at: usize, byte: u8| {
+            a[at] = byte;
+            a
+        };
+        let security = resident(0x50, 1, &[], &[1; 8]);
+        let cases = [
+            // One before it: its value inside its header, its type later.
+            vec![changed(20), edited(security.clone(), 0x14, 0x10), one(100)],
+            vec![changed(20), edited(security, 0, 0xD0), one(100)],
+            // Its own: the flag, a name, the valid length past the data's.
+            vec![changed(20), edited(one(100), 8, 0)],
+            vec![changed(20), edited(one(100), 9, 200)],
+            vec![changed(20), edited(one(100), 0x3F, 0x40)],
+        ];
+        for (case, attributes) in cases.into_iter().enumerate() {
+            let mut image = later(attributes);
+            assert_eq!(
+                verdict(&mut image, 8),
+                claimed(ConditionTwo::Later),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_resident_value_is_not_read_as_a_run_list() {
+        // At 0x20, where a run list's offset would be, the value has one that
+        // leads to a run on cluster 100.
+        let mut value = [0; 0x40];
+        value[0x08] = 0x48;
+        value[0x30..0x33].copy_from_slice(&[0x11, 1, 100]);
+        let mut damaged = resident(0x50, 1, &[], &value);
+        damaged[0x14] = 0x10;
+        let mut image = later(vec![changed(20), damaged]);
+        assert!(matches!(verdict(&mut image, 8), Verdict::Recover { .. }));
+        assert_eq!(recovery(&mut image, limits()).0.unread(), 1);
+    }
+
+    #[test]
     fn a_record_that_cannot_be_read_is_counted() {
         let mut torn = rec(FREED, &[one(100)]);
         torn[510] ^= 1;
         let mut misplaced = rec(FREED, &[one(100)]);
         misplaced[0x2C] = 9;
-        for damaged in [torn, misplaced] {
+        let mut unaligned = one(100);
+        unaligned[4] = 4;
+        let cut = rec(FREED, &[unaligned]);
+        for damaged in [torn, misplaced, cut] {
             let mut image = volume(&[(8, damaged)], &[]);
             assert_eq!(recovery(&mut image, limits()).0.unread(), 1);
         }

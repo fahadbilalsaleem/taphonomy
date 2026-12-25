@@ -193,3 +193,28 @@ an image of a drive that trims; content behind a real `$REPARSE_POINT` of
 Windows' system compression, deduplication or a file kept online (held by
 unit tests on built records); a volume where a freed record that cannot be
 read hides a rival.
+
+## Appendix B: what a damaged run list still names (2026-12-25)
+
+Decision C says that of a run list that cannot be read, what could be read is
+kept. The code kept the record's other streams and dropped the list whole,
+and an attribute that was refused hid every one after it. The runs before the
+fault are now claims, with the record's own keys, and so are those of every
+attribute whose length can be followed: past a refused one, and of a refused
+one where its header still points at a run list. The record is still counted
+as not all read. The listing and the recovery of the record's own streams
+stay as strict as they were.
+Decided by the planning session under the decision-making the author
+delegated on 2026-11-13 and restated on 2026-12-25.
+
+**Measured** on a made volume of 512-byte clusters with one bit flipped in
+about 1 of 50 records, with scripts that are not in the repository: in one
+copy a single bit in the run list of one deleted file of 237 runs had 110
+older files recovered with that file's bytes. With this change none is. 38
+more files are refused: those that lost clusters to it, and some that did
+not, because a length or a start read from a damaged list can be wrong. A
+refused file is named in the report; a wrong one is not known to be wrong.
+
+**What this does not reach:** a record that is lost whole. On another copy
+of that volume 93 files hold the bytes of a later file whose record was
+overwritten. The report says that not every claim was read.

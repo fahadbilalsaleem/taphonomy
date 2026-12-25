@@ -42,7 +42,7 @@ the measurement is linked.
   ([ADR-0022](docs/decisions/ADR-0022-m15-exfat-recovery-decisions.md)).
 * Lists an NTFS volume's files, directories and named data streams, live and
   deleted, from its `$MFT`, and recovers a deleted one, in one piece or many,
-  where every cluster is free, no other deleted file that names one of them
+  where every cluster is free, no other file's record that names one of them
   changed later or cannot be ordered against it, and what they hold is not
   zeros only, as a drive that has trimmed them returns. A file NTFS
   compressed, and one whose run list is spread over several `$MFT` records, is

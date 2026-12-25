@@ -134,6 +134,21 @@ pub fn decode_runs(
     limit: usize,
 ) -> Result<Vec<DataRun>, RunError> {
     let mut runs = Vec::new();
+    decode_runs_into(&mut runs, list, start_vcn, end_vcn, cluster_count, limit)?;
+    Ok(runs)
+}
+
+/// As [`decode_runs`], into `runs`, which is empty. Where the list is
+/// refused, `runs` holds those read before the fault: each lies on the
+/// volume, and none is known to be right.
+pub fn decode_runs_into(
+    runs: &mut Vec<DataRun>,
+    list: &[u8],
+    start_vcn: u64,
+    end_vcn: u64,
+    cluster_count: u64,
+    limit: usize,
+) -> Result<(), RunError> {
     let mut at = 0usize;
     let mut vcn = start_vcn;
     let mut lcn = 0i64;
@@ -213,7 +228,7 @@ pub fn decode_runs(
             expected_end,
         });
     }
-    Ok(runs)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -437,6 +452,23 @@ pub(crate) mod tests {
                     expected_end: end + 1
                 })
             );
+        }
+    }
+
+    #[test]
+    fn a_refused_list_leaves_the_runs_before_the_fault() {
+        let first = run(5, Some(10));
+        let cases = [
+            (list(&[first.clone(), run(1, Some(5))]), 9, 2),
+            (list(&[first.clone(), run(1, Some(-11))]), 5, 1),
+            (list(&[first.clone(), run(1, Some(VOLUME as i64))]), 5, 1),
+            (first, 4, 1),
+        ];
+        for (bytes, end, kept) in cases {
+            let mut runs = Vec::new();
+            assert!(decode_runs_into(&mut runs, &bytes, 0, end, VOLUME, 16).is_err());
+            assert_eq!(runs.len(), kept);
+            assert_eq!((runs[0].lcn, runs[0].length), (Some(10), 5));
         }
     }
 

@@ -328,6 +328,60 @@ impl MftRecord {
             done: false,
         }
     }
+
+    /// Every run list the record still holds, for the clusters it may claim,
+    /// never for a file's content: a refused attribute does not hide those
+    /// after it, and its own list is taken from where its header says. `false`
+    /// with them if an attribute was refused.
+    pub(crate) fn run_lists(&self) -> (Vec<RunList<'_>>, bool) {
+        let (mut lists, mut whole) = (Vec::new(), true);
+        let mut walk = self.attributes();
+        for place in 0.. {
+            let (type_code, a) = match walk.raw() {
+                Ok(Some(raw)) => raw,
+                Ok(None) => break,
+                Err(_) => {
+                    whole = false;
+                    break;
+                }
+            };
+            walk.at += a.len();
+            match parse_attribute(a, type_code).map(|a| a.body) {
+                Ok(Body::NonResident(stream)) => lists.push(RunList {
+                    place,
+                    start_vcn: stream.start_vcn,
+                    end_vcn: stream.end_vcn,
+                    bytes: stream.run_list,
+                }),
+                Ok(Body::Resident { .. }) => {}
+                Err(_) => {
+                    whole = false;
+                    // Where a resident header has its value's offset, one that
+                    // is not resident has a zero: the flag may be what is wrong.
+                    if a.len() > NON_RESIDENT_HEADER
+                        && (a[8] != 0 || le_u16(a, 0x14) == 0)
+                        && let Some(bytes) = a.get(usize::from(le_u16(a, 0x20))..)
+                    {
+                        lists.push(RunList {
+                            place,
+                            start_vcn: le_u64(a, 0x10),
+                            end_vcn: le_u64(a, 0x18),
+                            bytes,
+                        });
+                    }
+                }
+            }
+        }
+        (lists, whole)
+    }
+}
+
+/// The run list of the attribute at `place` in its record.
+pub(crate) struct RunList<'a> {
+    pub place: usize,
+    pub start_vcn: u64,
+    pub end_vcn: u64,
+    pub bytes: &'a [u8],
 }
 
 /// An attribute of a record.
@@ -398,7 +452,9 @@ impl<'a> Iterator for Attributes<'a> {
 }
 
 impl<'a> Attributes<'a> {
-    fn step(&mut self) -> Result<Option<Attribute<'a>>, AttributeError> {
+    /// The type and bytes of the attribute at `self.at`, its length checked;
+    /// `None` at the end marker.
+    fn raw(&self) -> Result<Option<(u32, &'a [u8])>, AttributeError> {
         let at = self.at;
         // The header checked `used <= record.len()` and `first + 4 <= used`.
         if at.checked_add(4).is_none_or(|end| end > self.used) {
@@ -422,6 +478,14 @@ impl<'a> Attributes<'a> {
                 length: raw_length,
             });
         }
+        let record: &'a [u8] = self.record;
+        Ok(Some((type_code, &record[at..at + length])))
+    }
+
+    fn step(&mut self) -> Result<Option<Attribute<'a>>, AttributeError> {
+        let Some((type_code, bytes)) = self.raw()? else {
+            return Ok(None);
+        };
         if type_code == 0 {
             return Err(AttributeError::TypeZero);
         }
@@ -431,10 +495,9 @@ impl<'a> Attributes<'a> {
                 found: type_code,
             });
         }
-        let record: &'a [u8] = self.record;
-        let attribute = parse_attribute(&record[at..at + length], type_code)?;
+        let attribute = parse_attribute(bytes, type_code)?;
         self.previous_type = type_code;
-        self.at = at + length;
+        self.at += bytes.len();
         Ok(Some(attribute))
     }
 }
@@ -490,6 +553,7 @@ fn parse_attribute(a: &[u8], type_code: u32) -> Result<Attribute<'_>, AttributeE
     if name_len > 0 && (name_at < header || name_end > length) {
         return Err(outside("name is outside it", name_at));
     }
+    let contents_at = header.max(if name_len > 0 { name_end } else { 0 });
     Ok(Attribute {
         type_code,
         id: le_u16(a, 0x0E),
@@ -503,8 +567,7 @@ fn parse_attribute(a: &[u8], type_code: u32) -> Result<Attribute<'_>, AttributeE
             // The run list starts after the name, which sits after the header.
             Body::NonResident(n) => {
                 let run_at = usize::from(le_u16(a, 0x20));
-                if run_at < header.max(if name_len > 0 { name_end } else { 0 }) || run_at >= length
-                {
+                if run_at < contents_at || run_at >= length {
                     return Err(outside("run list is outside it", run_at));
                 }
                 Body::NonResident(NonResident {
@@ -512,7 +575,14 @@ fn parse_attribute(a: &[u8], type_code: u32) -> Result<Attribute<'_>, AttributeE
                     ..n
                 })
             }
-            resident => resident,
+            // So does the value.
+            resident => {
+                let value_at = usize::from(le_u16(a, 0x14));
+                if value_at < contents_at {
+                    return Err(outside("value is outside it", value_at));
+                }
+                resident
+            }
         },
     })
 }
@@ -976,6 +1046,16 @@ pub(crate) mod tests {
         });
         assert_eq!(attr_why(value_len), Some("value is outside it"));
         assert_eq!(attr_why(value_at), Some("value is outside it"));
+        // Inside the header, as a non-resident attribute whose flag was lost
+        // reads, or inside the name.
+        let named = resident(0x80, 0, &[b'n', 0], &[]);
+        for (a, at) in [(res(), 0u16), (res(), 0x17), (named, 0x19)] {
+            let inside = walk(a, |a| {
+                a[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+                a[0x14..0x16].copy_from_slice(&at.to_le_bytes());
+            });
+            assert_eq!(attr_why(inside), Some("value is outside it"));
+        }
     }
 
     #[test]

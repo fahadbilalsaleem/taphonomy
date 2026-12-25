@@ -136,14 +136,14 @@ has the field at `0x2C` and states there a number that is neither 0 nor its
 own is refused as damaged (`RecordError::Number`). One that states 0 is
 read as before.
 
-**Why.** On made volumes in which some records were replaced by the bytes
-of others, as a write to the wrong place leaves them, the program read each
-as the record it lay in place of. What the lost record had claimed was gone
-and nothing said so, and a deleted file could be written with a later
-file's bytes. The lost record now counts as one that could not be read, in
-the listing and in `NTFS claims`. A deleted file is still written where
-nothing readable names a later one; the report says that not every claim
-was read.
+**Why.** On made volumes in which some records were replaced by the bytes of
+others, as a write to the wrong place leaves them, the program read each as
+the record it lay in place of. What the lost record had claimed was gone and
+nothing said so, and a deleted file could be written with a later file's
+bytes. The lost record is now counted as refused in the listing and as one
+that could not be read in `NTFS claims`. A deleted file is still written
+where nothing readable names a later one; the report says that not every
+claim was read.
 
 **Measured** with a separate reader that is not in the repository, on
 NIST's 24 NTFS images and 51 volumes made with ntfs-3g: every record that
@@ -152,11 +152,25 @@ The records that do not are unused, without a name, and state 0.
 
 **Alternatives.** Refusing 0 as well, where the record is in use, would
 also find a copy of record 0 written over another record. It is left out:
-0 is what a writer that does not know the field leaves, and Decision B
-does not call that damage.
+Decision B does not call a field left 0 damage, and no volume measured
+settles whether every writer fills it.
 
 **Unchanged by it:** what is listed and recovered on those 75 images.
 
 **Not measured:** a volume made by Windows 2000 and used by a later
 Windows, on which some headers may lack the field; there it is not
 compared.
+
+## Appendix C: a resident value inside its header (2026-12-25)
+
+Decision B refuses a field that reaches past its attribute. A resident value
+that starts before the end of the header, or of the name, is now refused as
+well, as a run list there already was. One flipped bit, the flag that says an
+attribute is not resident, had turned the `$DATA` of a deleted file into a
+resident one of no bytes at offset 0, and an empty file was recovered.
+Decided by the planning session under the decision-making the author
+delegated on 2026-11-13 and restated on 2026-12-25.
+
+**Measured** with a separate reader that is not in the repository: no
+attribute of any record on NIST's 24 NTFS images or on 51 volumes made with
+ntfs-3g has its value or its run list there.
