@@ -158,6 +158,8 @@ pub enum Unassessed {
     HeldElsewhere,
     /// More extension records than `MAX_EXTENSIONS`.
     Extensions,
+    /// A record not mapped may claim the clusters (`ADR-0041` Decision C).
+    PartialMft,
 }
 
 impl fmt::Display for Unassessed {
@@ -176,6 +178,7 @@ impl fmt::Display for Unassessed {
             Self::HeldElsewhere => {
                 "has a reparse point and is not all stored: its content may be held elsewhere"
             }
+            Self::PartialMft => "$MFT is not all mapped",
         })
     }
 }
@@ -712,8 +715,9 @@ impl Recovery {
         limits: RecoveryLimits,
         claims: &mut Claims,
     ) -> Result<(), Unassessed> {
-        let count = mft.summary().record_count;
-        for number in 0..count.min(limits.records) {
+        let map = mft.summary();
+        let count = map.record_count;
+        for number in 0..count.min(limits.records).min(map.mapped_count) {
             let record = match mft.read_record(reader, number) {
                 Ok(record) => record,
                 Err(
@@ -728,6 +732,9 @@ impl Recovery {
             if !self.claim(reader, mft, &record, limits.claim_runs, claims)? {
                 self.unread += 1;
             }
+        }
+        if map.mapped_count < count {
+            return Err(Unassessed::PartialMft);
         }
         if count > limits.records {
             return Err(Unassessed::ClaimBound);
@@ -1227,7 +1234,7 @@ pub(crate) mod tests {
     use crate::evidence::tests::MemoryImage;
     use crate::hash::Sha256Hasher;
     use crate::ntfs_mft::MftLimits;
-    use crate::ntfs_mft::tests::{CLUSTER, RECORD, boot, data, extent, image, mft_record};
+    use crate::ntfs_mft::tests::{CLUSTER, RECORD, boot, data, entry, extent, image, mft_record};
     use crate::ntfs_record::tests::{non_resident_attribute, record, resident};
     use crate::ntfs_record::{FLAG_DIRECTORY, FLAG_IN_USE};
     use crate::ntfs_runs::tests::{list, run};
@@ -1988,6 +1995,33 @@ pub(crate) mod tests {
     #[test]
     fn the_bytes_for_holes_are_bounded_by_the_image_and_an_allowance() {
         assert_eq!(RecoveryLimits::new(5).hole_bytes, 5 + HOLE_ALLOWANCE);
+    }
+
+    /// Record 0 maps 8 of 32 records and its list names no more: a rival may
+    /// lie in the rest (`ADR-0041`).
+    #[test]
+    fn a_broken_map_leaves_only_what_is_inside_a_record() {
+        let streams = [resident(TYPE_DATA, 0, &[], b"kept"), one_named("s", 100)];
+        let mut image = volume(&[(7, rec(FREED, &streams))], &[]);
+        let mut first = extents("", &[(2, Some(4))], 2 * CLUSTER, 2 * CLUSTER);
+        first[0x28..0x30].copy_from_slice(&(8 * CLUSTER).to_le_bytes());
+        first[0x30..0x38].copy_from_slice(&(8 * CLUSTER).to_le_bytes());
+        let listed = resident(TYPE_ATTRIBUTE_LIST, 0, &[], &entry(0, 0, 0));
+        let record0 = rec(FLAG_IN_USE, &[listed, first]);
+        image.write(extent().start_byte().unwrap() + 4 * CLUSTER, &record0);
+        assert_eq!(
+            judged(&mut image, 7, limits()),
+            [
+                Verdict::Recover(Source::Resident(b"kept".to_vec())),
+                Verdict::NotAssessed(Unassessed::PartialMft)
+            ]
+        );
+        // The records not mapped were not asked for, so none failed to read.
+        assert_eq!(recovery(&mut image, limits()).0.unread(), 0);
+    }
+
+    fn one_named(name: &str, lcn: u64) -> Vec<u8> {
+        extents(name, &[(1, Some(lcn))], CLUSTER, CLUSTER)
     }
 
     #[test]

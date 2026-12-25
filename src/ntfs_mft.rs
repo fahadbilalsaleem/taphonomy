@@ -2,17 +2,20 @@
 //! record from it (stage S1, `ADR-0033`).
 //!
 //! Record 0 is read where the boot sector says and must be `$MFT`'s own; its
-//! unnamed `$DATA` run list maps every other record. Nothing inside a record
-//! is interpreted, no `$ATTRIBUTE_LIST` is followed and nothing is
-//! decompressed: those are later stages'. An `$MFT` this stage cannot follow
-//! is refused, not guessed at. Every offset is built with checked
-//! arithmetic, and a record is read piecewise because it may span two runs.
+//! unnamed `$DATA` run list maps every other record. Where that list does not
+//! fit record 0, its `$ATTRIBUTE_LIST` names the records holding the further
+//! pieces, which are followed in order; a piece that cannot be believed ends
+//! the map there (`ADR-0041`). Nothing else inside a record is interpreted and
+//! nothing is decompressed. An `$MFT` whose record 0 cannot be followed is
+//! refused, not guessed at. Every offset is built with checked arithmetic, and
+//! a record is read piecewise because it may span two runs.
 
 use std::fmt;
+use std::ops::Range;
 
 use crate::error::Error;
 use crate::evidence::EvidenceReader;
-use crate::filesystem::VolumeExtent;
+use crate::filesystem::{VolumeExtent, le_u16, le_u32, le_u64};
 use crate::ntfs_boot::NtfsBootSector;
 use crate::ntfs_record::{
     ATTRIBUTE_COMPRESSED, ATTRIBUTE_ENCRYPTED, ATTRIBUTE_SPARSE, AttributeError, Body, MftRecord,
@@ -20,10 +23,16 @@ use crate::ntfs_record::{
 };
 use crate::ntfs_runs::{DataRun, RunError, decode_runs};
 
-/// The most runs `$MFT`'s data may hold. The project's choice, not a limit of
-/// the format: a 4096-byte record holds at most 2,016 runs, so this guards a
-/// decoder defect and a larger record size.
+/// The most runs `$MFT`'s data may hold, over all its pieces. The project's
+/// choice, not a limit of the format: a later piece that passes it ends the
+/// map, and record 0's piece past it refuses the volume.
 pub const MAX_MFT_RUNS: usize = 4096;
+
+/// The most bytes an `$ATTRIBUTE_LIST` holds (ntfs-3g's `layout.h`).
+const MAX_LIST_BYTES: u64 = 256 * 1024;
+
+/// A list entry's fixed fields.
+const LIST_ENTRY_BYTES: usize = 26;
 
 /// Bounds of the project's own, which a test makes small.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,8 +58,6 @@ pub enum MftOpenError {
     Attribute(AttributeError),
     NotInUse,
     NotBase,
-    /// `$MFT` described by more than one record: not followed.
-    AttributeList,
     /// The unnamed `$DATA` is absent, resident, not from cluster 0 or
     /// compressed, encrypted or sparse; `why` says which.
     Data {
@@ -89,9 +96,6 @@ impl fmt::Display for MftOpenError {
             Self::Attribute(e) => write!(f, "$MFT record 0: {e}"),
             Self::NotInUse => f.write_str("$MFT record 0 is not in use"),
             Self::NotBase => f.write_str("$MFT record 0 names a base record"),
-            Self::AttributeList => {
-                f.write_str("$MFT has an $ATTRIBUTE_LIST, which is not followed")
-            }
             Self::Data { why, value } => write!(f, "$MFT's unnamed $DATA {why} ({value})"),
             Self::Runs(e) => write!(f, "$MFT's run list: {e}"),
             Self::NoRuns => f.write_str("$MFT's $DATA has no runs"),
@@ -121,6 +125,10 @@ pub enum ReadRecordError {
         number: u64,
         record_count: u64,
     },
+    /// The record lies past where `$MFT`'s map breaks off.
+    NotMapped {
+        number: u64,
+    },
     /// The record was never written: it lies past `$MFT`'s valid data
     /// length, which reads as zeros, or in a sparse run.
     Unwritten {
@@ -139,6 +147,9 @@ impl fmt::Display for ReadRecordError {
                 number,
                 record_count,
             } => write!(f, "record {number} of {record_count}"),
+            Self::NotMapped { number } => {
+                write!(f, "record {number} is past where $MFT's map breaks off")
+            }
             Self::Unwritten { number, why } => write!(f, "record {number} {why}"),
             Self::Offset => f.write_str("a record offset does not fit 64 bits"),
             Self::Unreadable(e) => write!(f, "record could not be read: {e}"),
@@ -157,6 +168,12 @@ pub struct MftSummary {
     pub run_count: usize,
     pub first_lcn: u64,
     pub first_run_clusters: u64,
+    /// The records, from 0, that the pieces followed map whole.
+    pub mapped_count: u64,
+    /// The records that hold the map.
+    pub map_records: u32,
+    /// Why the map breaks off, and at which record (0 for the list itself).
+    pub broken: Option<(&'static str, u64)>,
 }
 
 /// A checked `$MFT`, from which records are read.
@@ -169,6 +186,46 @@ pub struct Mft {
     record_count: u64,
     data_size: u64,
     valid_size: u64,
+    mapped_count: u64,
+    map_records: u32,
+    broken: Option<(&'static str, u64)>,
+}
+
+/// Two runs of `runs` that have clusters name one cluster.
+fn overlapping(runs: &[DataRun]) -> bool {
+    let mut spans: Vec<(u64, u64)> = runs
+        .iter()
+        .filter_map(|run| run.lcn.map(|lcn| (lcn, run.length)))
+        .collect();
+    spans.sort_unstable();
+    spans.windows(2).any(|pair| {
+        pair[0]
+            .0
+            .checked_add(pair[0].1)
+            .is_none_or(|end| end > pair[1].0)
+    })
+}
+
+/// The unnamed `$DATA` entries of an `$ATTRIBUTE_LIST`: each piece's first
+/// cluster, record number and sequence. Every entry must parse.
+fn parse_list(mut list: &[u8]) -> Result<Vec<(u64, u64, u16)>, &'static str> {
+    let mut pieces = Vec::new();
+    while !list.is_empty() {
+        let length = match list.len() {
+            0..LIST_ENTRY_BYTES => 0,
+            _ => usize::from(le_u16(list, 4)),
+        };
+        if length < LIST_ENTRY_BYTES || length % 8 != 0 || length > list.len() {
+            return Err("an $ATTRIBUTE_LIST entry does not parse");
+        }
+        if le_u32(list, 0) == TYPE_DATA && list[6] == 0 {
+            let reference = le_u64(list, 16);
+            let number = reference & 0xFFFF_FFFF_FFFF;
+            pieces.push((le_u64(list, 8), number, (reference >> 48) as u16));
+        }
+        list = &list[length..];
+    }
+    Ok(pieces)
 }
 
 impl Mft {
@@ -200,11 +257,11 @@ impl Mft {
         if record.header.base.is_some() {
             return Err(E::NotBase);
         }
-        let mut data = None;
+        let (mut data, mut list) = (None, None);
         for attribute in record.attributes() {
             let attribute = attribute.map_err(E::Attribute)?;
             match attribute.type_code {
-                TYPE_ATTRIBUTE_LIST => return Err(E::AttributeList),
+                TYPE_ATTRIBUTE_LIST if list.is_none() => list = Some(attribute.body),
                 TYPE_DATA if attribute.name.is_empty() && data.is_none() => data = Some(attribute),
                 _ => {}
             }
@@ -260,18 +317,19 @@ impl Mft {
         }
 
         // The runs end at the attribute's last cluster (the decoder checked),
-        // so its allocation is that many clusters, within the volume.
-        let expected = stream
-            .end_vcn
-            .checked_add(1)
-            .and_then(|clusters| clusters.checked_mul(cluster_bytes))
-            .ok_or(E::Offset)?;
+        // so its allocation is that many clusters, within the volume; with a
+        // list, further records may hold the rest of it.
+        let covered = stream.end_vcn.checked_add(1).ok_or(E::Offset)?;
+        let expected = covered.checked_mul(cluster_bytes).ok_or(E::Offset)?;
         let allocation = |why, limit| E::Allocation {
             why,
             allocated: stream.allocated,
             limit,
         };
-        if stream.allocated != expected {
+        let rest = list.is_some()
+            && stream.allocated > expected
+            && stream.allocated.is_multiple_of(cluster_bytes);
+        if stream.allocated != expected && !rest {
             return Err(allocation("is not its clusters' bytes", expected));
         }
         let volume_bytes = boot
@@ -294,21 +352,11 @@ impl Mft {
         }
 
         // A hostile `$MFT` could map two records onto the same clusters.
-        let mut spans: Vec<(u64, u64)> = runs
-            .iter()
-            .filter_map(|run| run.lcn.map(|lcn| (lcn, run.length)))
-            .collect();
-        spans.sort_unstable();
-        if spans.windows(2).any(|pair| {
-            pair[0]
-                .0
-                .checked_add(pair[0].1)
-                .is_none_or(|end| end > pair[1].0)
-        }) {
+        if overlapping(&runs) {
             return Err(E::RunsOverlap);
         }
 
-        Ok(Self {
+        let mut mft = Self {
             runs,
             volume_start,
             cluster_bytes,
@@ -316,7 +364,180 @@ impl Mft {
             record_count,
             data_size: stream.data,
             valid_size: stream.valid,
-        })
+            mapped_count: record_count,
+            map_records: 1,
+            broken: None,
+        };
+        let total = stream.allocated / cluster_bytes;
+        if let Some(list) = list
+            && covered < total
+        {
+            let base = record.header.sequence;
+            let clusters = boot.cluster_count;
+            mft.follow(reader, list, base, covered..total, clusters, limits.runs);
+        }
+        Ok(mft)
+    }
+
+    /// Adds the further pieces `list` names, from cluster `missing.start`
+    /// while clusters are missing. Where one cannot be followed the map breaks
+    /// off and says why (`ADR-0041` Decision C).
+    fn follow<R: EvidenceReader>(
+        &mut self,
+        reader: &mut R,
+        list: Body<'_>,
+        base: u16,
+        missing: Range<u64>,
+        volume_clusters: u64,
+        limit: usize,
+    ) {
+        let (mut covered, total) = (missing.start, missing.end);
+        let mut holders = vec![0];
+        let pieces = self.read_list(reader, list, volume_clusters, limit);
+        while covered < total {
+            // At most `record_count`: the data size is within the allocation.
+            let mapped = covered.saturating_mul(self.cluster_bytes) / u64::from(self.record_bytes);
+            self.mapped_count = mapped.min(self.record_count);
+            let next = pieces.as_ref().map_err(|&why| (why, 0)).and_then(|pieces| {
+                pieces
+                    .iter()
+                    .find(|piece| piece.0 == covered)
+                    .ok_or(("the list names no piece from the next cluster", 0))
+            });
+            let added = next.and_then(|&(_, number, sequence)| {
+                let wanted = (base, sequence);
+                self.piece(
+                    reader,
+                    number,
+                    wanted,
+                    covered..total,
+                    volume_clusters,
+                    limit,
+                )
+                .map(|runs| (number, runs))
+                .map_err(|why| (why, number))
+            });
+            match added {
+                Ok((number, runs)) => {
+                    covered += runs.iter().map(|run| run.length).sum::<u64>();
+                    self.runs.extend(runs);
+                    if !holders.contains(&number) {
+                        holders.push(number);
+                    }
+                }
+                Err(broken) => {
+                    self.broken = Some(broken);
+                    break;
+                }
+            }
+        }
+        if covered == total {
+            self.mapped_count = self.record_count;
+        }
+        self.map_records = u32::try_from(holders.len()).unwrap_or(u32::MAX);
+    }
+
+    /// The list's entries for the unnamed `$DATA`.
+    fn read_list<R: EvidenceReader>(
+        &self,
+        reader: &mut R,
+        list: Body<'_>,
+        volume_clusters: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, u64, u16)>, &'static str> {
+        let stream = match list {
+            Body::Resident { value } => return parse_list(value),
+            Body::NonResident(stream) => stream,
+        };
+        if stream.data > MAX_LIST_BYTES {
+            return Err("the $ATTRIBUTE_LIST is over 262144 bytes");
+        }
+        if stream.start_vcn != 0 || stream.valid != stream.data {
+            return Err("the $ATTRIBUTE_LIST is not whole");
+        }
+        let runs = decode_runs(stream.run_list, 0, stream.end_vcn, volume_clusters, limit)
+            .map_err(|_| "the $ATTRIBUTE_LIST's run list is refused")?;
+        // At most `MAX_LIST_BYTES`.
+        let mut bytes = vec![0u8; stream.data as usize];
+        read_runs(
+            reader,
+            &runs,
+            self.volume_start,
+            self.cluster_bytes,
+            0,
+            &mut bytes,
+        )
+        .map_err(|_| "the $ATTRIBUTE_LIST could not be read")?;
+        parse_list(&bytes)
+    }
+
+    /// The runs of the piece that record `number` holds from cluster
+    /// `missing.start`, believed on its own evidence (`ADR-0041` Decision B).
+    fn piece<R: EvidenceReader>(
+        &self,
+        reader: &mut R,
+        number: u64,
+        (base, sequence): (u16, u16),
+        missing: Range<u64>,
+        volume_clusters: u64,
+        limit: usize,
+    ) -> Result<Vec<DataRun>, &'static str> {
+        use ReadRecordError as E;
+        let record = self.read_record(reader, number).map_err(|e| match e {
+            E::OutOfRange { .. } | E::NotMapped { .. } => "its record is outside the part mapped",
+            E::Unreadable(_) => "its record could not be read",
+            _ => "its record is not a readable record",
+        })?;
+        let header = record.header;
+        if !header.in_use() {
+            return Err("its record is not in use");
+        }
+        if header.base != Some((0, base)) {
+            return Err("its record's base is not $MFT's record");
+        }
+        if header.sequence != sequence {
+            return Err("its record's sequence is not the list's");
+        }
+        let (flags, stream) = record
+            .attributes()
+            .map_while(Result::ok)
+            .find_map(|a| match a.body {
+                Body::NonResident(stream)
+                    if a.type_code == TYPE_DATA
+                        && a.name.is_empty()
+                        && stream.start_vcn == missing.start =>
+                {
+                    Some((a.flags, stream))
+                }
+                _ => None,
+            })
+            .ok_or("its record holds no $DATA from the next cluster")?;
+        if flags & (ATTRIBUTE_COMPRESSED | ATTRIBUTE_ENCRYPTED | ATTRIBUTE_SPARSE) != 0 {
+            return Err("its $DATA is compressed, encrypted or sparse");
+        }
+        let left = limit.saturating_sub(self.runs.len());
+        let runs = decode_runs(
+            stream.run_list,
+            stream.start_vcn,
+            stream.end_vcn,
+            volume_clusters,
+            left,
+        )
+        .map_err(|e| match e {
+            RunError::TooManyRuns { .. } => "the bound on runs is passed",
+            _ => "its run list is refused",
+        })?;
+        // The decoder accepts an empty piece, which would not move on.
+        if runs.is_empty() {
+            return Err("its piece holds no cluster");
+        }
+        if stream.end_vcn >= missing.end {
+            return Err("its piece passes the allocation");
+        }
+        if overlapping(&[self.runs.as_slice(), &runs].concat()) {
+            return Err("its piece covers clusters already mapped");
+        }
+        Ok(runs)
     }
 
     pub fn summary(&self) -> MftSummary {
@@ -329,6 +550,9 @@ impl Mft {
             run_count: self.runs.len(),
             first_lcn: first.and_then(|run| run.lcn).unwrap_or(0),
             first_run_clusters: first.map_or(0, |run| run.length),
+            mapped_count: self.mapped_count,
+            map_records: self.map_records,
+            broken: self.broken,
         }
     }
 
@@ -347,6 +571,10 @@ impl Mft {
                 number,
                 record_count: self.record_count,
             });
+        }
+        // Before the valid data: a record not mapped is never "unwritten".
+        if number >= self.mapped_count {
+            return Err(E::NotMapped { number });
         }
         let record_bytes = u64::from(self.record_bytes);
         let start = number.checked_mul(record_bytes).ok_or(E::Offset)?;
@@ -528,6 +756,9 @@ pub(crate) mod tests {
                 run_count: 1,
                 first_lcn: 4,
                 first_run_clusters: 1,
+                mapped_count: 4,
+                map_records: 1,
+                broken: None,
             }
         );
     }
@@ -672,14 +903,12 @@ pub(crate) mod tests {
             (4 * CLUSTER, 4096, 4096),
             &list(&[run(2, Some(4)), run(2, Some(-1))]),
         );
-        let listed = with(&[resident(TYPE_ATTRIBUTE_LIST, 0, &[], &[0; 8]), data(1, 4)]);
 
         // What each refusal's `Debug` must hold: its variant, or the reason a
         // merged variant carries. Two cases need another boot sector.
         let cases = [
             ("NotInUse", standard(), plain(0)),
             ("NotBase", standard(), based),
-            ("AttributeList", standard(), listed),
             ("is absent", standard(), with(&[])),
             ("is absent", standard(), with(&[named])),
             (
@@ -881,5 +1110,381 @@ pub(crate) mod tests {
     fn an_unreadable_record_0_is_the_evidence_failing() {
         let mut image = MemoryImage::new(START_LBA * 512 + 4 * CLUSTER + 100);
         assert!(matches!(open(&mut image), Err(MftOpenError::Unreadable(_))));
+    }
+
+    // An `$MFT` in pieces (`ADR-0041`). Record 0, of sequence 7, maps cluster
+    // 4 (records 0 to 3); record 1 holds the piece at cluster 6 (4 to 7) and
+    // record 5, inside that piece, the one at cluster 8 (8 to 11).
+
+    const SEQUENCE: u16 = 7;
+    const BASE: u64 = (SEQUENCE as u64) << 48;
+
+    /// A sealed record with sequence `sequence` and base reference `base`.
+    pub(crate) fn extension(
+        flags: u16,
+        sequence: u16,
+        base: u64,
+        attributes: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut bytes = record(RECORD, flags, attributes);
+        bytes[0x10..0x12].copy_from_slice(&sequence.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&base.to_le_bytes());
+        bytes
+    }
+
+    /// An entry of 32 bytes for the unnamed `$DATA` from cluster `vcn` in
+    /// record `number`.
+    pub(crate) fn entry(vcn: u64, number: u64, sequence: u16) -> Vec<u8> {
+        let mut e = vec![0u8; 32];
+        e[0..4].copy_from_slice(&TYPE_DATA.to_le_bytes());
+        e[4] = 32;
+        e[8..16].copy_from_slice(&vcn.to_le_bytes());
+        e[16..24].copy_from_slice(&(number | u64::from(sequence) << 48).to_le_bytes());
+        e
+    }
+
+    /// The `$DATA` of a further piece: clusters `vcns`, their runs `runs`.
+    fn piece(vcns: (u64, u64), runs: &[Vec<u8>]) -> Vec<u8> {
+        non_resident_attribute(TYPE_DATA, &[], vcns, (0, 0, 0), &list(runs))
+    }
+
+    /// Record 0's piece: one cluster at 4 of `total`.
+    fn first_piece(total: u64) -> Vec<u8> {
+        let bytes = total * CLUSTER;
+        non_resident_attribute(
+            TYPE_DATA,
+            &[],
+            (0, 0),
+            (bytes, bytes, bytes),
+            &list(&[run(1, Some(4))]),
+        )
+    }
+
+    fn filler() -> Vec<u8> {
+        record(RECORD, 1, &[resident(0x10, 0, &[], &[9; 4])])
+    }
+
+    /// Record 1 holding `data`, as a piece must.
+    fn holder(data: Vec<u8>) -> Vec<u8> {
+        extension(1, 1, BASE, &[data])
+    }
+
+    fn second() -> Vec<u8> {
+        holder(piece((1, 1), &[run(1, Some(6))]))
+    }
+
+    /// The volume, with record 0 holding `listing`, `total` clusters and
+    /// `record1` for record 1.
+    fn split(listing: Vec<u8>, total: u64, record1: Vec<u8>) -> MemoryImage {
+        let record0 = extension(1, SEQUENCE, 0, &[listing, first_piece(total)]);
+        let first = [record0, record1, filler(), filler()].concat();
+        let third = holder(piece((2, 2), &[run(1, Some(8))]));
+        let middle = [filler(), third, filler(), filler()].concat();
+        let last = [filler(), filler(), filler(), filler()].concat();
+        image(&[(4, &first), (6, &middle), (8, &last)])
+    }
+
+    fn resident_list(entries: &[Vec<u8>]) -> Vec<u8> {
+        resident(TYPE_ATTRIBUTE_LIST, 0, &[], &entries.concat())
+    }
+
+    /// A list of `data` bytes, `valid` of them written, at cluster 20.
+    fn list_at_20(data: u64, valid: u64) -> Vec<u8> {
+        let clusters = data.div_ceil(CLUSTER);
+        non_resident_attribute(
+            TYPE_ATTRIBUTE_LIST,
+            &[],
+            (0, clusters - 1),
+            (clusters * CLUSTER, data, valid),
+            &list(&[run(clusters, Some(20))]),
+        )
+    }
+
+    fn two_entries() -> Vec<Vec<u8>> {
+        vec![entry(0, 0, SEQUENCE), entry(1, 1, 1)]
+    }
+
+    #[test]
+    fn a_second_piece_is_followed_from_a_resident_or_a_non_resident_list() {
+        // Two entries that are no piece: a named stream, another attribute.
+        let mut named = entry(1, 6, 1);
+        named[6] = 1;
+        let mut other = entry(1, 6, 1);
+        other[0] = 0xB0;
+        let listed = [entry(0, 0, SEQUENCE), named, other, entry(1, 1, 1)];
+        let entries = two_entries().concat();
+        let resident = split(resident_list(&listed), 2, second());
+        let length = entries.len() as u64;
+        let mut outside = split(list_at_20(length, length), 2, second());
+        outside.write(START_LBA * 512 + 20 * CLUSTER, &entries);
+        for mut image in [resident, outside] {
+            let mft = open(&mut image).unwrap();
+            let summary = mft.summary();
+            assert_eq!(
+                (summary.run_count, summary.map_records, summary.mapped_count),
+                (2, 2, 8)
+            );
+            assert_eq!(summary.broken, None);
+            assert!(mft.read_record(&mut image, 7).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_third_piece_is_read_through_the_second() {
+        let entries = [entry(0, 0, SEQUENCE), entry(1, 1, 1), entry(2, 5, 1)];
+        let mut image = split(resident_list(&entries), 3, second());
+        let mft = open(&mut image).unwrap();
+        let summary = mft.summary();
+        assert_eq!(
+            (summary.run_count, summary.map_records, summary.mapped_count),
+            (3, 3, 12)
+        );
+        assert!(mft.read_record(&mut image, 11).is_ok());
+    }
+
+    /// One record holding two pieces counts once.
+    #[test]
+    fn a_record_may_hold_two_pieces() {
+        let both = [
+            piece((1, 1), &[run(1, Some(6))]),
+            piece((2, 2), &[run(1, Some(8))]),
+        ];
+        let entries = [entry(0, 0, SEQUENCE), entry(1, 1, 1), entry(2, 1, 1)];
+        let holder = extension(1, 1, BASE, &both);
+        let mut image = split(resident_list(&entries), 3, holder);
+        let summary = open(&mut image).unwrap().summary();
+        assert_eq!((summary.run_count, summary.map_records), (3, 2));
+    }
+
+    /// Record 5 is in the second piece, past the end of the evidence.
+    #[test]
+    fn a_piece_whose_record_cannot_be_read_ends_the_map() {
+        let entries = [entry(0, 0, SEQUENCE), entry(1, 1, 1), entry(2, 5, 1)];
+        let record0 = extension(1, SEQUENCE, 0, &[resident_list(&entries), first_piece(3)]);
+        let first = [record0, second()].concat();
+        let start = START_LBA * 512 + 4 * CLUSTER;
+        let mut image = MemoryImage::new(start + CLUSTER);
+        image.write(start, &first);
+        let summary = open(&mut image).unwrap().summary();
+        let why = "its record could not be read";
+        assert_eq!(summary.broken, Some((why, 5)));
+        assert_eq!(summary.mapped_count, 8);
+    }
+
+    /// Data shorter than what record 0 maps: no more records than it holds.
+    #[test]
+    fn a_broken_map_names_no_record_past_the_data() {
+        let mut first = first_piece(2);
+        first[0x30..0x38].copy_from_slice(&1024u64.to_le_bytes());
+        first[0x38..0x40].copy_from_slice(&1024u64.to_le_bytes());
+        let listed = resident_list(&[entry(0, 0, 0)]);
+        let summary = open_record0(record(RECORD, 1, &[listed, first]))
+            .unwrap()
+            .summary();
+        assert_eq!((summary.record_count, summary.mapped_count), (1, 1));
+        assert!(summary.broken.is_some());
+    }
+
+    /// The list moved another attribute, so it is not read: record 0 maps all.
+    #[test]
+    fn a_list_beside_a_complete_map_opens() {
+        let listed = resident(TYPE_ATTRIBUTE_LIST, 0, &[], &[0; 8]);
+        let record0 = record(RECORD, 1, &[listed, data(1, 4)]);
+        let summary = open_record0(record0).unwrap().summary();
+        assert_eq!((summary.map_records, summary.broken), (1, None));
+    }
+
+    #[test]
+    fn a_list_does_not_excuse_an_allocation_short_or_uneven() {
+        for (clusters, allocated) in [(2, CLUSTER), (1, 2 * CLUSTER + 8)] {
+            let mut first = non_resident_attribute(
+                TYPE_DATA,
+                &[],
+                (0, clusters - 1),
+                (0, 0, 0),
+                &list(&[run(clusters, Some(4))]),
+            );
+            first[0x28..0x30].copy_from_slice(&allocated.to_le_bytes());
+            first[0x30..0x38].copy_from_slice(&1024u64.to_le_bytes());
+            first[0x38..0x40].copy_from_slice(&1024u64.to_le_bytes());
+            let record0 = record(RECORD, 1, &[resident_list(&two_entries()), first]);
+            assert!(matches!(
+                open_record0(record0),
+                Err(MftOpenError::Allocation { .. })
+            ));
+        }
+    }
+
+    /// The map breaks off after record 0's piece, for `why` at record `at`.
+    fn breaks(mut image: MemoryImage, runs: usize, why: &str, at: u64) {
+        let limits = MftLimits { runs };
+        let boot = boot(8, RECORD as u32, 4);
+        let mft = Mft::open(&mut image, &boot, extent(), limits).unwrap();
+        let summary = mft.summary();
+        assert_eq!(summary.broken, Some((why, at)), "{why}");
+        assert_eq!(
+            (summary.run_count, summary.map_records, summary.mapped_count),
+            (1, 1, 4),
+            "{why}"
+        );
+        assert!(mft.read_record(&mut image, 3).is_ok(), "{why}");
+        assert!(
+            matches!(
+                mft.read_record(&mut image, 4),
+                Err(ReadRecordError::NotMapped { number: 4 })
+            ),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_piece_that_cannot_be_believed_ends_the_map() {
+        let data = || piece((1, 1), &[run(1, Some(6))]);
+        let with_flags = |flags: u16| {
+            let mut a = data();
+            a[0x0C..0x0E].copy_from_slice(&flags.to_le_bytes());
+            holder(a)
+        };
+        let named = non_resident_attribute(
+            TYPE_DATA,
+            &[b'a', 0],
+            (1, 1),
+            (0, 0, 0),
+            &list(&[run(1, Some(6))]),
+        );
+        let mut torn = second();
+        torn[1022] ^= 0xFF;
+        let no_data = "its record holds no $DATA from the next cluster";
+        let protected = "its $DATA is compressed, encrypted or sparse";
+        let base = "its record's base is not $MFT's record";
+        let cases = [
+            ("its record is not in use", extension(0, 1, BASE, &[data()])),
+            (base, extension(1, 1, BASE | 2, &[data()])),
+            (base, extension(1, 1, 8 << 48, &[data()])),
+            (
+                "its record's sequence is not the list's",
+                extension(1, 2, BASE, &[data()]),
+            ),
+            (no_data, holder(resident(0x10, 0, &[], &[0; 4]))),
+            (no_data, holder(named)),
+            (no_data, holder(resident(TYPE_DATA, 0, &[], &[1]))),
+            (no_data, {
+                let mut other = data();
+                other[0] = 0xA0;
+                holder(other)
+            }),
+            (no_data, holder(piece((2, 2), &[run(1, Some(6))]))),
+            (protected, with_flags(0x0001)),
+            (protected, with_flags(0x4000)),
+            (protected, with_flags(0x8000)),
+            ("its piece holds no cluster", holder(piece((1, 0), &[]))),
+            (
+                "its piece covers clusters already mapped",
+                holder(piece((1, 1), &[run(1, Some(4))])),
+            ),
+            (
+                "its piece passes the allocation",
+                holder(piece((1, 2), &[run(2, Some(6))])),
+            ),
+            ("its run list is refused", holder(piece((1, 1), &[]))),
+            ("its record is not a readable record", torn),
+        ];
+        for (why, record1) in cases {
+            breaks(
+                split(resident_list(&two_entries()), 2, record1),
+                MAX_MFT_RUNS,
+                why,
+                1,
+            );
+        }
+        let image = split(resident_list(&two_entries()), 2, second());
+        breaks(image, 1, "the bound on runs is passed", 1);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_followed_ends_the_map() {
+        let followed = |entries: &[Vec<u8>]| split(resident_list(entries), 2, second());
+        let first = || entry(0, 0, SEQUENCE);
+        let none = "the list names no piece from the next cluster";
+        let bad = "an $ATTRIBUTE_LIST entry does not parse";
+        let with_length = |length: u8| {
+            let mut e = entry(1, 1, 1);
+            e[4] = length;
+            e
+        };
+        breaks(followed(&[first()]), MAX_MFT_RUNS, none, 0);
+        // A length of 0 would be met again for ever; 64 is past the end, 28
+        // not a multiple of 8, and 8 bytes are no entry.
+        // Whole but for its length: taken, it would be followed.
+        let mut uneven = with_length(28);
+        uneven.truncate(28);
+        let short = [
+            with_length(0),
+            with_length(64),
+            uneven,
+            vec![0; 8],
+            vec![0; 4],
+        ];
+        for bad_entry in short {
+            breaks(followed(&[first(), bad_entry]), MAX_MFT_RUNS, bad, 0);
+        }
+        // Record 6 lies in the piece it is to map; record 0 has no base.
+        let outside = "its record is outside the part mapped";
+        breaks(
+            followed(&[first(), entry(1, 6, 1)]),
+            MAX_MFT_RUNS,
+            outside,
+            6,
+        );
+        breaks(
+            followed(&[first(), entry(1, 0, SEQUENCE)]),
+            MAX_MFT_RUNS,
+            "its record's base is not $MFT's record",
+            0,
+        );
+
+        let length = 64;
+        let mut later = list_at_20(length, length);
+        later[0x10] = 1;
+        for (listing, why) in [
+            (later, "the $ATTRIBUTE_LIST is not whole"),
+            (
+                list_at_20(MAX_LIST_BYTES + 8, MAX_LIST_BYTES + 8),
+                "the $ATTRIBUTE_LIST is over 262144 bytes",
+            ),
+            (
+                list_at_20(length, length - 8),
+                "the $ATTRIBUTE_LIST is not whole",
+            ),
+        ] {
+            let mut image = split(listing, 2, second());
+            image.write(START_LBA * 512 + 20 * CLUSTER, &two_entries().concat());
+            breaks(image, MAX_MFT_RUNS, why, 0);
+        }
+    }
+
+    /// 512-byte clusters: record 0's 9 clusters end inside record 4, which is
+    /// past the valid data too. It is not mapped, not never written.
+    #[test]
+    fn a_record_across_the_end_of_the_map_is_not_mapped() {
+        let data = non_resident_attribute(
+            TYPE_DATA,
+            &[],
+            (0, 8),
+            (16 * 512, 16 * 512, 1024),
+            &list(&[run(9, Some(8))]),
+        );
+        let record0 = record(RECORD, 1, &[resident_list(&[entry(0, 0, 0)]), data]);
+        let mut image = MemoryImage::new((START_LBA + 4096) * 512);
+        image.write((START_LBA + 8) * 512, &record0);
+        let boot = boot(1, 1024, 8);
+        let mft = Mft::open(&mut image, &boot, extent(), MftLimits::default()).unwrap();
+        assert_eq!(mft.summary().mapped_count, 4);
+        for number in [4, 7] {
+            assert!(matches!(
+                mft.read_record(&mut image, number),
+                Err(ReadRecordError::NotMapped { .. })
+            ));
+        }
     }
 }

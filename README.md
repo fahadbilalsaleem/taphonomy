@@ -196,7 +196,10 @@ Taphonomy is early, and deliberately narrow.
   compression and deduplication hold it, and clusters that hold only zeros;
   [KNOWN_ISSUES.md](docs/development/KNOWN_ISSUES.md) lists every case. A
   record used again leaves no trace, so an NTFS volume's `coverage` is never
-  `complete`. TexFAT is identified and reported as unsupported.
+  `complete`. An `$MFT` whose map lies in more than one record is followed
+  (`ADR-0041`); where the map breaks off, the records after it are counted
+  as not listed, and no stream with clusters of its own is recovered on that
+  volume. TexFAT is identified and reported as unsupported.
 * It reads disk images, not physical devices, and only MBR and GPT
   partition tables with 512-byte sectors. A volume with no partition table
   is read when sector 0 is a FAT12, FAT16, FAT32, exFAT or NTFS boot record

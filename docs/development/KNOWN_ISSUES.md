@@ -612,9 +612,9 @@ whatever its records hold.
   It need not be rare: on a made volume of 512-byte clusters filled with
   small files, where a large file was written over deleted ones, deleted,
   and its record used again, 294 of 947 recovered files held a later file's
-  bytes, and no `$MFT` record named their clusters any more. The generator of
-  that volume is not in the repository. This is why the level is
-  `UNVERIFIED`. `$LogFile` is not read.
+  bytes, and no `$MFT` record named their clusters any more; with clusters of
+  4096 bytes, 916 of 1265. The generator of these volumes is not in the
+  repository. This is why the level is `UNVERIFIED`. `$LogFile` is not read.
 * Where the log sequence number is 0, as ntfs-3g leaves it, the change
   time decides alone, and a clock set back between two files can give the
   older one the later one's clusters.
@@ -649,6 +649,7 @@ whatever its records hold.
   * the volume has more than 4294967295 clusters;
   * `$Bitmap` cannot be used, which leaves only values inside their records
     recovered;
+  * `$MFT` is not all mapped, which leaves the same;
   * a bound of the project's own was reached: on claims, on `$Bitmap` bytes,
     or on the bytes written for holes.
 * A stream spread over extension records is put in order by the first
@@ -672,8 +673,17 @@ whatever its records hold.
   left out with them.
 * The listing follows no `$ATTRIBUTE_LIST`. What the base record holds is
   listed, and the record is counted under `NTFS records not listed`: names,
-  streams or the size may lie in other records. A deleted file's content is
-  recovered from its extension records all the same (`ADR-0040`).
+  streams or the size may lie in other records. A folder whose own name lies
+  in another record leaves everything under it listed as an orphan. `$MFT`'s
+  own record is among those counted where it has a list. A deleted file's
+  content is recovered from its extension records all the same (`ADR-0040`).
+* `$MFT`'s list is followed for its own map only (`ADR-0041`). Where the map
+  breaks off, the records after it are counted as not listed, and no stream
+  with clusters of its own is recovered on that volume; values inside their
+  records are. At most 4096 runs of `$MFT` are held over all its pieces, a
+  bound of the project's own that ends the map in the same way. A volume
+  whose `$MFT` record 0 does not parse is still refused: `$MFTMirr` is not
+  used.
 * No directory index is read. A path is built from each name's parent
   reference; a name whose path cannot be built is printed as an orphan
   with the reason.

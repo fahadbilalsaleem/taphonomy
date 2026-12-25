@@ -29,6 +29,13 @@ history.
   replayed in CI, and `scripts/experiments/carve-score.py` judges what was
   written against an image's published truth.
 
+- An NTFS volume whose `$MFT` is mapped by more than one record, as a full and
+  fragmented volume's can be, is opened instead of refused (`ADR-0041`). Each
+  further piece is followed through the part already mapped and believed on
+  its own evidence. Where the map breaks off, the report says why, the records
+  after it are counted as not listed, and no stream with clusters of its own
+  is recovered on that volume.
+
 - Deleted NTFS files and named streams are recovered (`ADR-0037`). A value
   still inside its record is recovered; a larger one is recovered where
   `$Bitmap` calls every cluster of it free and no other deleted record with
@@ -74,12 +81,11 @@ history.
   states the record count and size, the runs, and the data and valid bytes.
   Any record can be read by number, applying the fixups and checking the
   header; a record's attributes are walked and each non-resident run list
-  decoded. Nothing is listed: no name, time or file content is read, no
-  `$ATTRIBUTE_LIST` is followed and nothing is decompressed, so the volume
-  still stays a gap. An `$MFT` that fails a check is counted as `NTFS MFTs
-  refused`, instead of as not analysed; one the evidence could not supply is
-  counted as a partition not read. A fuzz target, `ntfs_mft`, drives the
-  reader.
+  decoded. Nothing is listed: no name, time or file content is read and
+  nothing is decompressed, so the volume still stays a gap. An `$MFT` that
+  fails a check is counted as `NTFS MFTs refused`, instead of as not
+  analysed; one the evidence could not supply is counted as a partition not
+  read. A fuzz target, `ntfs_mft`, drives the reader.
 
 - A generated NTFS fixture, `ntfs-mbr.img`, made by `mkntfs`: generating the
   fixtures now needs `ntfs-3g`. The tests read every record of its `$MFT`,

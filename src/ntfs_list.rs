@@ -495,8 +495,9 @@ pub fn list<R: EvidenceReader>(
     limits: ListLimits,
     visit: &mut Visit<'_, R>,
 ) -> ListSummary {
-    let count = mft.summary().record_count;
-    let end = count.min(limits.records);
+    let map = mft.summary();
+    let count = map.record_count;
+    let end = count.min(limits.records).min(map.mapped_count);
     let mut lister = Lister {
         paths: Paths {
             limits,
@@ -522,7 +523,12 @@ pub fn list<R: EvidenceReader>(
         ..
     } = lister;
     if summary.stopped.is_none() && end < count {
-        summary.stopped = Some(("the bound on records", end));
+        let why = if map.mapped_count < limits.records {
+            "$MFT's map breaks off"
+        } else {
+            "the bound on records"
+        };
+        summary.stopped = Some((why, end));
     }
     if let Some((_, first)) = summary.stopped {
         summary.not_visited = count - first;
@@ -542,7 +548,7 @@ mod tests {
     use crate::error::Error;
     use crate::evidence::tests::MemoryImage;
     use crate::ntfs_mft::MftLimits;
-    use crate::ntfs_mft::tests::{RECORD, boot, data, extent, image, mft_record};
+    use crate::ntfs_mft::tests::{RECORD, boot, data, entry, extent, image, mft_record};
     use crate::ntfs_record::tests::{non_resident_attribute, record, resident};
     use crate::ntfs_record::{FLAG_DIRECTORY, FLAG_IN_USE};
 
@@ -1417,5 +1423,41 @@ mod tests {
         let (lines, summary) = run_limited(16, &[], limits);
         assert!(lines.is_empty(), "{lines:?}");
         assert_eq!((summary.not_visited, summary.root_unusable), (13, 0));
+    }
+
+    /// `$MFT`'s list names no piece after record 0's, which maps 8 of 12
+    /// records (`ADR-0041`).
+    #[test]
+    fn a_listing_stops_where_the_map_breaks_off() {
+        let listed = resident(TYPE_ATTRIBUTE_LIST, 0, &[], &entry(0, 0, 0));
+        // Two clusters at 4, of three.
+        let first = non_resident_attribute(
+            TYPE_DATA,
+            &[],
+            (0, 1),
+            (12288, 12288, 12288),
+            &[0x11, 2, 4, 0],
+        );
+        let mut mft = rec(FILE, &[listed, first]);
+        mft.resize(8 * RECORD, 0);
+        let records = [
+            (5, rec(DIR, &[name(ROOT, 3, ".")])),
+            (6, rec(FILE, &[name(10, WIN32, "x"), content(1)])),
+        ];
+        for (number, bytes) in records {
+            mft[number * RECORD..(number + 1) * RECORD].copy_from_slice(&bytes);
+        }
+        let mut image = image(&[(4, &mft)]);
+        let mft = open(&mut image);
+        let (lines, summary) = run_with(&mut image, &mft, ListLimits::new(128));
+        assert_eq!(
+            lines,
+            [
+                "0 counted has an $ATTRIBUTE_LIST",
+                "6 f 1 orphan(not read r10) x"
+            ]
+        );
+        assert_eq!(summary.stopped, Some(("$MFT's map breaks off", 8)));
+        assert_eq!(summary.not_visited, 4);
     }
 }

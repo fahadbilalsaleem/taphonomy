@@ -40,7 +40,70 @@ fn mft_record_0() -> [u8; 1024] {
     r
 }
 
-fn run_on_ntfs_partition(name: &str, total_sectors: u64, with_mft: bool) -> Output {
+/// Records 0 and 1 of an `$MFT` in two pieces (`ADR-0041`): record 0 gets an
+/// `$ATTRIBUTE_LIST` and maps one of two clusters; record 1 holds the other,
+/// at cluster 5, or with `whole` false is blank.
+fn mft_in_pieces(whole: bool) -> Vec<u8> {
+    let single = mft_record_0();
+    let mut r = single.to_vec();
+    r[0x10] = 1;
+    r[0x38..0x90].fill(0);
+    // The list, resident: two entries of 32 bytes for the unnamed `$DATA`.
+    r[0x38..0x3C].copy_from_slice(&0x20u32.to_le_bytes());
+    r[0x3C..0x40].copy_from_slice(&0x58u32.to_le_bytes());
+    r[0x48..0x4C].copy_from_slice(&64u32.to_le_bytes());
+    r[0x4C..0x4E].copy_from_slice(&0x18u16.to_le_bytes());
+    for (at, first, record) in [(0x50, 0u8, 0u8), (0x70, 1, 1)] {
+        r[at] = 0x80;
+        r[at + 4] = 32;
+        r[at + 8] = first;
+        r[at + 16] = record;
+        r[at + 22] = 1;
+    }
+    let data = 0x90;
+    r[data..data + 0x48].copy_from_slice(&single[0x38..0x80]);
+    for at in [0x28, 0x30, 0x38] {
+        r[data + at..data + at + 8].copy_from_slice(&8192u64.to_le_bytes());
+    }
+    r[data + 0x48..data + 0x4C].copy_from_slice(&[0xFF; 4]);
+    r[0x18..0x1C].copy_from_slice(&0xE0u32.to_le_bytes());
+
+    if !whole {
+        r.resize(2048, 0);
+        return r;
+    }
+    let mut holder = single;
+    holder[0x10] = 1;
+    // Its base: record 0, of sequence 1.
+    holder[0x26] = 1;
+    // Clusters 1 to 1, one cluster at 5.
+    holder[0x38 + 0x10] = 1;
+    holder[0x38 + 0x18] = 1;
+    holder[0x38 + 0x28..0x38 + 0x40].fill(0);
+    holder[0x38 + 0x42] = 5;
+    r.extend(holder);
+    r
+}
+
+#[test]
+fn an_mft_in_pieces_says_how_far_its_map_goes() {
+    let line = "    MFT map              held in ";
+    for (whole, expected) in [
+        (true, "2 records, 8 of 8 records mapped\n"),
+        (
+            false,
+            "1 record, 4 of 8 records mapped; breaks off at record 1: its record is not a readable record\n",
+        ),
+    ] {
+        let records = mft_in_pieces(whole);
+        let name = format!("pieces-{whole}.img");
+        let output = run_on_ntfs_partition(&name, 586_880, Some(&records));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&format!("{line}{expected}")), "{stdout}");
+    }
+}
+
+fn run_on_ntfs_partition(name: &str, total_sectors: u64, mft: Option<&[u8]>) -> Output {
     let mut mbr = [0u8; 512];
     mbr[450] = 0x07;
     mbr[454..458].copy_from_slice(&(START as u32).to_le_bytes());
@@ -70,11 +133,11 @@ fn run_on_ntfs_partition(name: &str, total_sectors: u64, with_mft: bool) -> Outp
         .seek(SeekFrom::Start(START * 512))
         .expect("seeking to the volume");
     image.write_all(&boot).expect("writing the boot sector");
-    if with_mft {
+    if let Some(records) = mft {
         image
             .seek(SeekFrom::Start(START * 512 + 4 * 4096))
             .expect("seeking to the MFT");
-        image.write_all(&mft_record_0()).expect("writing record 0");
+        image.write_all(records).expect("writing the MFT");
     }
     image
         .set_len((START + SECTORS) * 512)
@@ -89,7 +152,7 @@ fn run_on_ntfs_partition(name: &str, total_sectors: u64, with_mft: bool) -> Outp
 
 #[test]
 fn an_ntfs_volume_prints_its_geometry_and_stays_a_gap() {
-    let output = run_on_ntfs_partition("good.img", 586_880, true);
+    let output = run_on_ntfs_partition("good.img", 586_880, Some(&mft_record_0()));
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     let block = "partition 1   filesystem NTFS\n    bytes per sector     512\n    sectors per cluster  8\n    cluster count        73360\n    MFT first cluster    4\n    MFT mirror cluster   36680\n    MFT record bytes     1024\n    index record bytes   4096\n    volume id            0x1fc905327871d29f\n    MFT records          4 of 1024 bytes\n    MFT runs             1 (first at cluster 4, 1 clusters)\n    MFT data bytes       4096 (valid 4096)\n      r5        counted: root is not a directory in use\n    NTFS records         0 not in use, 3 unused, 0 unwritten, 0 extension, 1 without a name, 0 orphan names\n    NTFS not listed      0 refused, 0 not read, 0 with an $ATTRIBUTE_LIST, 1 unusable root, 0 past a bound\n    NTFS: deleted files listed; a deleted file's folders are named as they are now\n";
@@ -104,7 +167,7 @@ fn an_ntfs_volume_prints_its_geometry_and_stays_a_gap() {
 
 #[test]
 fn a_refused_ntfs_mft_is_reported_and_counted_instead_of_unsupported() {
-    let output = run_on_ntfs_partition("no-mft.img", 586_880, false);
+    let output = run_on_ntfs_partition("no-mft.img", 586_880, None);
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(
@@ -119,7 +182,7 @@ fn a_refused_ntfs_mft_is_reported_and_counted_instead_of_unsupported() {
 
 #[test]
 fn a_refused_ntfs_boot_sector_is_reported_and_counted() {
-    let output = run_on_ntfs_partition("too-long.img", 586_882, false);
+    let output = run_on_ntfs_partition("too-long.img", 586_882, None);
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(

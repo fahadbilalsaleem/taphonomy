@@ -1371,6 +1371,19 @@ fn print_ntfs_mft(out: &mut Report, mft: &MftSummary) {
         mft.data_bytes,
         mft.valid_bytes
     );
+    if mft.map_records > 1 || mft.broken.is_some() {
+        let broken = mft.broken.map_or_else(String::new, |(why, record)| {
+            format!("; breaks off at record {record}: {why}")
+        });
+        say!(
+            out,
+            "    MFT map              held in {} record{}, {} of {} records mapped{broken}",
+            mft.map_records,
+            if mft.map_records == 1 { "" } else { "s" },
+            mft.mapped_count,
+            mft.record_count
+        );
+    }
 }
 
 fn print_identified(

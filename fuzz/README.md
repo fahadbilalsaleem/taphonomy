@@ -11,10 +11,11 @@ here is part of the release binary; this directory has its own
 - `exfat_reader`: drives the exFAT reader directly (live tree, bitmap
   check, claims) over each partition and over the whole image as one
   volume.
-- `ntfs_mft`: drives the NTFS boot sector, `$MFT` open, the listing
-  (`ADR-0034`, `ADR-0035`) and up to 64 records, their attributes and the run list of
-  each non-resident one, over each partition and over the whole image as
-  one volume. Its mutator also
+- `ntfs_mft`: drives the NTFS boot sector, `$MFT` open with its further
+  pieces (`ADR-0041`), the listing (`ADR-0034`, `ADR-0035`) with the recovery
+  of its deleted streams (`ADR-0037`), and up to 128 records, their
+  attributes and the run list of each non-resident one, over each partition
+  and over the whole image as one volume. Its mutator also
   rewrites the end-of-sector words of every `FILE` record
   (`reseal_ntfs_records`), so a mutated record reaches the checks after its
   fixups.
@@ -34,7 +35,7 @@ FAT12 and FAT16 volumes are reached by `analyse_image` through its seeds
 
 `NTFS`, a directory of NTFS volumes (`*.img`, `*.dd`), adds one seed for each,
 `NAME.ntfs.seed`: the volume's boot sector (and the MBR before it) and the
-first 200 sectors of its `$MFT`, because a whole volume is over the input
+first 248 sectors of its `$MFT`, because a whole volume is over the input
 limit. A volume whose `$MFT` lies past the 262,144 sectors a fuzz image holds
 is named and left out, with the reason. CI gives it a directory holding the
 fixture `ntfs-mbr.img`.

@@ -2,8 +2,9 @@
 
 Each file is an input in the format of `fuzz/fuzz_targets/sparse.rs`. The CI
 replay runs every target on every file here (`.github/workflows/ci.yml`).
-All four were made by hand for EXP-0012's screen (b), each from a seed
-changed for one refusal and resealed. The first three reach a refusal no
+All were made by hand. The four for `analyse_image` and `exfat_reader` are
+from EXP-0012's screen (b), each from a seed changed for one refusal and
+resealed. The first three of those reach a refusal no
 fuzzing trial reached. The fourth was made for a refusal no trial reached
 (line 3566) and reaches the refusal at line 3612, which the trials had
 already reached (`ADR-0023`). Line numbers are those of the tree they were
@@ -23,3 +24,7 @@ checked against (`0994dd7`; the sites are the same as at `2bc7a76`).
   entered (`ExFatDirectoryError::BadCluster`, `src/exfat_directory.rs:3566`).
   It reaches the link check instead, at `src/exfat_directory.rs:3612`
   (canary #98), a refusal the trials had already reached.
+- `ntfs_mft-mft-in-pieces.seed`: an NTFS volume whose `$MFT` is two pieces:
+  record 0 holds a resident `$ATTRIBUTE_LIST`, and record 1 the second piece
+  (`ADR-0041`). It reaches the following of a further piece; it was made for
+  no refusal.
