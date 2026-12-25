@@ -380,11 +380,12 @@ those images first.
 targets exist in `fuzz/`: `analyse_image`, which runs the whole analysis
 over a sparse image, and `exfat_reader`, which drives the exFAT reader
 directly (both `ADR-0023`), `ntfs_mft` and `jpeg` (both below). CI replays
-their seeds and four committed
-regression inputs, which shows they still run and that a recorded input
-still does not crash; it runs no campaign, so it finds nothing new.
-Campaigns are run locally. The campaigns so far (`EXP-0012`) found no
-crash; absence of a crash is not evidence that none exists.
+their seeds and the committed inputs of `fuzz/regressions/`, which shows they
+still run and that a recorded input still does not crash; it runs no
+campaign, so it finds nothing new.
+Campaigns are run apart from it. None so far (`EXP-0012`, and those on the
+NTFS stages since) found a crash; absence of a crash is not evidence that none
+exists.
 
 What remains uncovered:
 
@@ -669,12 +670,24 @@ whatever its records hold.
   compression, deduplication and files kept online leave that shape and hold
   the content elsewhere. A file whose hole or unwritten end is its own is
   left out with them.
-* The listing follows no `$ATTRIBUTE_LIST`. What the base record holds is
-  listed, and the record is counted under `NTFS records not listed`: names,
-  streams or the size may lie in other records. A folder whose own name lies
-  in another record leaves everything under it listed as an orphan. `$MFT`'s
-  own record is among those counted where it has a list. A deleted file's
-  content is recovered from its extension records all the same (`ADR-0040`).
+* A record with an `$ATTRIBUTE_LIST` is listed with the extension records
+  that name it; the list itself is not read (`ADR-0042`). The report's line
+  `with an $ATTRIBUTE_LIST` counts those of which something may be missing:
+  every deleted one; a live one whose names are not as many as its link
+  count, one of whose streams has no known size, or one of whose extension
+  records does not read, parse or merge, or of which there are more than 8192;
+  and every one where `$MFT` was not all passed over (a bound, or a map that
+  breaks off). With no usable `$Bitmap`, or on a volume of more than
+  4,294,967,295 clusters, no extension record is mapped, so the listing is that
+  of the base records alone, and a folder whose name lies in another record
+  leaves everything under it listed as an orphan.
+* What this cannot see is an extension record that is gone. An unreadable one
+  that held only a named stream leaves its file uncounted; the unreadable
+  record's own line counts it.
+* Every extension record that names a record counts toward the 8192 for it,
+  tied to it or not, before any is read. Those of the whole volume, live and
+  freed, are bounded by the bound on claims, past which nothing with clusters
+  of its own is recovered.
 * `$MFT`'s list is followed for its own map only (`ADR-0041`). Where the map
   breaks off, the records after it are counted as not listed, and no stream
   with clusters of its own is recovered on that volume; values inside their
@@ -686,14 +699,18 @@ whatever its records hold.
   reference; a name whose path cannot be built is printed as an orphan
   with the reason.
 * No time is printed, and no live file's content is read.
-* A deleted file's listing line shows what its record holds; the `content`
-  line says whether it is recovered. A record used again is gone from the
+* A deleted file's listing line shows what its records still hold; the
+  `content` line says whether it is recovered. ntfs-3g empties an extension
+  record that held a name when it deletes the file, so that name is gone: a
+  deleted folder named there leaves what was below it as orphans, and a
+  deleted file's streams are listed without a path. How Windows leaves such
+  a record was not measured. A record used again is gone from the
   listing, and a removed hard link or stream of a live file is not listed.
 * A deleted file's folders are named as they are now: a folder renamed or
   moved after the deletion gives the file the folder's present name.
 * A freed parent is accepted only at the sequence that one freeing leaves.
-* An extension record is only counted. A base record with no name lists
-  only its named streams.
+* An extension record gets no lines of its own. A record with no name, in it
+  or in its extension records, lists only its named streams.
 * The bounds on records, parent records read and depth are the project's
   own; the first two end the listing and say so.
 * Compared with `fls` on NIST's NTFS images and on volumes written through

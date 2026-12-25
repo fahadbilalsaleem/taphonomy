@@ -634,8 +634,9 @@ pub struct RunCounts {
     /// structure and a format not analysed are different findings.
     ntfs_mft_refused: usize,
 
-    /// An NTFS record refused, not read, holding an `$ATTRIBUTE_LIST` or past
-    /// a bound, and an unusable record 5 (`ADR-0034`).
+    /// An NTFS record refused, not read or past a bound, one with an
+    /// `$ATTRIBUTE_LIST` of which something may be missing, and an unusable
+    /// record 5 (`ADR-0034`, `ADR-0042`).
     ntfs_records_not_listed: usize,
 
     /// An NTFS volume listed: a record used again leaves no trace of the

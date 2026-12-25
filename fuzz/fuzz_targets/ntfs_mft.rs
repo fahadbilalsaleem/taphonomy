@@ -2,8 +2,8 @@
 //! over the whole image as one volume: the boot sector, `$MFT`'s own
 //! record, up to 128 records, every attribute of each, and the run list of
 //! every non-resident one (`ADR-0033`), and the listing with small bounds
-//! (`ADR-0034`, `ADR-0035`) with the recovery of its deleted streams
-//! (`ADR-0037`).
+//! (`ADR-0034`, `ADR-0035`) with what extension records hold of each record
+//! (`ADR-0042`) and the recovery of its deleted streams (`ADR-0037`).
 //!
 //! The whole image is tried as a volume at sector 0 because the analysis
 //! reads a volume only inside a partition table, and the made volumes are
@@ -94,12 +94,13 @@ fuzz_target!(|data: &[u8]| {
             hole_bytes: 1 << 16,
             extensions: 16,
         };
-        let mut recovery = Recovery::new(&mut image, &mft, &boot, extent, recovery_limits);
-        list(&mut image, &mft, limits, &mut |image, item| {
+        let (mut recovery, extensions) =
+            Recovery::new(&mut image, &mft, &boot, extent, recovery_limits);
+        list(&mut image, &mft, &extensions, limits, &mut |image, item| {
             let Item::Freed { record } = item else {
                 return;
             };
-            for decision in recovery.decide(image, &mft, record) {
+            for decision in recovery.decide(image, &mft, record, &extensions) {
                 // A recovered stream is read too, where it is small.
                 if let Verdict::Recover(source) = decision.verdict
                     && !matches!(source, Source::Runs { data, .. } if data > 1 << 16)

@@ -12,8 +12,8 @@ here is part of the release binary; this directory has its own
   check, claims) over each partition and over the whole image as one
   volume.
 - `ntfs_mft`: drives the NTFS boot sector, `$MFT` open with its further
-  pieces (`ADR-0041`), the listing (`ADR-0034`, `ADR-0035`) with the recovery
-  of its deleted streams (`ADR-0037`, `ADR-0040`), and up to 128 records,
+  pieces (`ADR-0041`), the listing (`ADR-0034`, `ADR-0035`, `ADR-0042`) with
+  the recovery of its deleted streams (`ADR-0037`, `ADR-0040`), and up to 128 records,
   their attributes and the run list of each non-resident one, over each
   partition and over the whole image as one volume; the decompressor also
   runs on the input as it is. Its mutator also rewrites the end-of-sector

@@ -14,6 +14,9 @@
 //! A compressed stream is read unit by unit through `ntfs_lznt1`, and one
 //! spread over extension records is put in order by its first clusters
 //! (`ADR-0040`). The `$ATTRIBUTE_LIST` itself is not read.
+//!
+//! The pass over every record also gives the listing its map of extension
+//! records (`ADR-0042`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,12 +28,12 @@ use crate::exfat_claims::{ClaimRun, Claimant, ConditionTwo, Key, decide};
 use crate::extraction::{ArtifactWriter, Extraction, Leftover};
 use crate::filesystem::{VolumeExtent, le_u64};
 use crate::ntfs_boot::NtfsBootSector;
-use crate::ntfs_list::{MAX_RECORDS, freed_sequence};
+use crate::ntfs_list::{Extensions, MAX_RECORDS, freed_sequence};
 use crate::ntfs_lznt1::decompress;
 use crate::ntfs_mft::{MAX_MFT_RUNS, Mft, ReadRecordError, read_runs};
 use crate::ntfs_record::{
     ATTRIBUTE_COMPRESSED, ATTRIBUTE_ENCRYPTED, Body, MftRecord, NonResident, RecordError,
-    TYPE_ATTRIBUTE_LIST, TYPE_DATA,
+    TYPE_ATTRIBUTE_LIST, TYPE_DATA, TYPE_FILE_NAME,
 };
 use crate::ntfs_runs::{DataRun, RunError, decode_runs};
 
@@ -647,10 +650,6 @@ pub struct Recovery {
     holes_left: u64,
     /// Records some claim of which may not have been read.
     unread: u64,
-    /// The base and the number of each extension record of a freed base,
-    /// sorted.
-    extensions: Vec<(u64, u64)>,
-    max_extensions: usize,
     /// The most runs the streams of one record may join: a hole is no claim,
     /// so the bound on claims does not count it.
     max_runs: usize,
@@ -659,14 +658,16 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    /// Reads `$Bitmap` and every record's claims.
+    /// Reads `$Bitmap` and every record's claims, and maps the extension
+    /// records on the way. The map is apart: the listing holds it while the
+    /// visitor it calls decides.
     pub fn new<R: EvidenceReader>(
         reader: &mut R,
         mft: &Mft,
         boot: &NtfsBootSector,
         extent: VolumeExtent,
         limits: RecoveryLimits,
-    ) -> Self {
+    ) -> (Self, Extensions) {
         let volume = Volume {
             // An extent whose start overflows could not have been opened.
             start: extent.start_byte().unwrap_or(u64::MAX),
@@ -687,20 +688,25 @@ impl Recovery {
             verdicts: Vec::new(),
             holes_left: limits.hole_bytes,
             unread: 0,
-            extensions: Vec::new(),
-            max_extensions: limits.extensions,
             max_runs: limits.claim_runs,
             runs_left: 0,
         };
+        let mut extensions = Extensions {
+            max: limits.extensions,
+            ..Extensions::default()
+        };
         if recovery.bitmap.is_some() {
             let mut claims = Claims::default();
-            recovery.cut = recovery.collect(reader, mft, limits, &mut claims).err();
-            recovery.extensions.sort_unstable();
+            recovery.cut = recovery
+                .collect(reader, mft, limits, &mut claims, &mut extensions)
+                .err();
             if recovery.cut.is_none() {
                 (recovery.owners, recovery.verdicts) = claims.verdicts();
             }
         }
-        recovery
+        extensions.pairs.sort_unstable();
+        extensions.whole = recovery.bitmap.is_some() && recovery.cut.is_none();
+        (recovery, extensions)
     }
 
     /// Records some claim of which may not have been read.
@@ -714,6 +720,7 @@ impl Recovery {
         mft: &Mft,
         limits: RecoveryLimits,
         claims: &mut Claims,
+        extensions: &mut Extensions,
     ) -> Result<(), Unassessed> {
         let map = mft.summary();
         let count = map.record_count;
@@ -729,7 +736,7 @@ impl Recovery {
                     continue;
                 }
             };
-            if !self.claim(reader, mft, &record, limits.claim_runs, claims)? {
+            if !self.claim(reader, mft, &record, limits.claim_runs, claims, extensions)? {
                 self.unread += 1;
             }
         }
@@ -750,6 +757,7 @@ impl Recovery {
         record: &MftRecord,
         limit: usize,
         claims: &mut Claims,
+        extensions: &mut Extensions,
     ) -> Result<bool, Unassessed> {
         let volume = self.volume;
         let header = record.header;
@@ -763,18 +771,20 @@ impl Recovery {
             }
             None => None,
         };
-        // Before the attributes are walked: one that cannot be read leaves
-        // the record tied, and its stream short of an extent.
-        if let Some(base) = &base
-            && record
-                .attributes()
-                .map_while(Result::ok)
-                .any(|a| matches!(a.type_code, TYPE_DATA | TYPE_REPARSE_POINT))
+        // Every extension record, live or freed: the tie is judged where its
+        // base is loaded. One whose attributes do not all walk is kept too,
+        // so that what it may hold is not taken for absent.
+        if let Some((number, _)) = header.base
+            && record.attributes().any(|a| {
+                a.map_or(true, |a| {
+                    matches!(a.type_code, TYPE_FILE_NAME | TYPE_DATA | TYPE_REPARSE_POINT)
+                })
+            })
         {
-            if self.extensions.len() >= limit {
+            if extensions.pairs.len() >= limit {
                 return Err(Unassessed::ClaimBound);
             }
-            self.extensions.push((base.number, record.number));
+            extensions.pairs.push((number, record.number));
         }
         let mut whole = true;
         for (place, attribute) in record.attributes().enumerate() {
@@ -832,6 +842,7 @@ impl Recovery {
         reader: &mut R,
         mft: &Mft,
         record: &MftRecord,
+        extensions: &Extensions,
     ) -> Vec<Decision> {
         let number = record.number;
         let listed = record
@@ -847,20 +858,12 @@ impl Recovery {
         };
         let mut extents = Vec::new();
         let mut reparse = extents_of(record, &mut extents);
-        let mut too_many = false;
-        if listed {
-            let from = self.extensions.partition_point(|&(base, _)| base < number);
-            let to = self.extensions.partition_point(|&(base, _)| base <= number);
-            too_many = to - from > self.max_extensions;
-            if !too_many {
-                for &(_, extension) in &self.extensions[from..to] {
-                    // One that no longer reads leaves its stream short.
-                    if let Ok(extension) = mft.read_record(reader, extension) {
-                        reparse |= extents_of(&extension, &mut extents);
-                    }
-                }
+        // One that no longer reads leaves its stream short.
+        let too_many = !extensions.tied(reader, mft, record, &mut |extension| {
+            if let Some(extension) = extension {
+                reparse |= extents_of(&extension, &mut extents);
             }
-        }
+        });
         // A listed record's streams are its names; any other's, its
         // attributes, one for one.
         let mut streams: Vec<Vec<Extent>> = if listed {
@@ -1233,6 +1236,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::evidence::tests::MemoryImage;
     use crate::hash::Sha256Hasher;
+    use crate::ntfs_list::{Item, ListLimits, list as list_files};
     use crate::ntfs_mft::MftLimits;
     use crate::ntfs_mft::tests::{CLUSTER, RECORD, boot, data, entry, extent, image, mft_record};
     use crate::ntfs_record::tests::{non_resident_attribute, record, resident};
@@ -1349,18 +1353,18 @@ pub(crate) mod tests {
         RecoveryLimits::new(1 << 20)
     }
 
-    fn recovery(image: &mut MemoryImage, limits: RecoveryLimits) -> (Recovery, Mft) {
+    fn recovery(image: &mut MemoryImage, limits: RecoveryLimits) -> (Recovery, Mft, Extensions) {
         let mft = open(image);
-        let recovery = Recovery::new(image, &mft, &test_boot(), extent(), limits);
-        (recovery, mft)
+        let (recovery, extensions) = Recovery::new(image, &mft, &test_boot(), extent(), limits);
+        (recovery, mft, extensions)
     }
 
     /// The verdicts for record `number`'s streams.
     fn judged(image: &mut MemoryImage, number: u64, limits: RecoveryLimits) -> Vec<Verdict> {
-        let (mut recovery, mft) = recovery(image, limits);
+        let (mut recovery, mft, extensions) = recovery(image, limits);
         let record = mft.read_record(image, number).unwrap();
         recovery
-            .decide(image, &mft, &record)
+            .decide(image, &mft, &record, &extensions)
             .into_iter()
             .map(|d| d.verdict)
             .collect()
@@ -1383,7 +1387,7 @@ pub(crate) mod tests {
         let Verdict::Recover(source) = verdict(image, number) else {
             panic!("record {number} is not recovered");
         };
-        let (recovery, _) = recovery(image, limits());
+        let (recovery, ..) = recovery(image, limits());
         let extraction = recovery.extract(image, &source, None).unwrap();
         let mut hasher = Sha256Hasher::new();
         hasher.update(expected);
@@ -1441,7 +1445,7 @@ pub(crate) mod tests {
             let Verdict::Recover(source) = verdict(&mut image, 8) else {
                 panic!("not recovered");
             };
-            let (recovery, _) = recovery(&mut image, limits());
+            let (recovery, ..) = recovery(&mut image, limits());
             recovery.zeros_only(&mut image, &source).unwrap()
         };
         let last = 300 * CLUSTER + CLUSTER - 1;
@@ -1681,7 +1685,7 @@ pub(crate) mod tests {
                 &list(runs),
             );
             let mut image = volume(&[(6, rec(FLAG_IN_USE, &[stream]))], &[]);
-            let (_, mft) = recovery(&mut image, limits());
+            let (_, mft, _) = recovery(&mut image, limits());
             // One cluster more than one cluster of `$Bitmap` has bits for.
             let volume = Volume {
                 start: 0,
@@ -1844,9 +1848,12 @@ pub(crate) mod tests {
             bitmap_bytes: bytes,
             ..limits()
         };
-        let mut recovery = Recovery::new(reader, &mft, boot, extent(), bound);
+        let (mut recovery, extensions) = Recovery::new(reader, &mft, boot, extent(), bound);
         let record = mft.read_record(reader, 8).unwrap();
-        recovery.decide(reader, &mft, &record).remove(0).verdict
+        recovery
+            .decide(reader, &mft, &record, &extensions)
+            .remove(0)
+            .verdict
     }
 
     #[test]
@@ -1900,10 +1907,13 @@ pub(crate) mod tests {
         let base = extent().start_byte().unwrap() + 200 * CLUSTER;
         image.write(base + 524_288 / 8, &[1]);
         let mft = open(&mut image);
-        let mut recovery = Recovery::new(&mut image, &mft, &boot, extent(), limits());
+        let (mut recovery, extensions) = Recovery::new(&mut image, &mft, &boot, extent(), limits());
         let mut decide = |number| {
             let record = mft.read_record(&mut image, number).unwrap();
-            recovery.decide(&mut image, &mft, &record).remove(0).verdict
+            recovery
+                .decide(&mut image, &mft, &record, &extensions)
+                .remove(0)
+                .verdict
         };
         assert_eq!(
             decide(8),
@@ -1929,10 +1939,11 @@ pub(crate) mod tests {
             ];
             let mut image = volume(&records, &[]);
             let mft = open(&mut image);
-            let mut recovery = Recovery::new(&mut image, &mft, &boot, extent(), limits());
+            let (mut recovery, extensions) =
+                Recovery::new(&mut image, &mft, &boot, extent(), limits());
             let record = mft.read_record(&mut image, 8).unwrap();
             assert_eq!(
-                recovery.decide(&mut image, &mft, &record)[0].verdict,
+                recovery.decide(&mut image, &mft, &record, &extensions)[0].verdict,
                 Verdict::NotAssessed(Unassessed::Bitmap)
             );
         }
@@ -1967,10 +1978,13 @@ pub(crate) mod tests {
             hole_bytes: CLUSTER,
             ..limits()
         };
-        let (mut recovery, mft) = recovery(&mut image, limits);
+        let (mut recovery, mft, extensions) = recovery(&mut image, limits);
         let mut decide = |number| {
             let record = mft.read_record(&mut image, number).unwrap();
-            recovery.decide(&mut image, &mft, &record).remove(0).verdict
+            recovery
+                .decide(&mut image, &mft, &record, &extensions)
+                .remove(0)
+                .verdict
         };
         assert!(recovered(&decide(8)));
         assert_eq!(decide(9), Verdict::NotAssessed(Unassessed::HoleBound));
@@ -1984,10 +1998,10 @@ pub(crate) mod tests {
             cluster_count: 1 << 32,
             ..test_boot()
         };
-        let mut recovery = Recovery::new(&mut image, &mft, &boot, extent(), limits());
+        let (mut recovery, extensions) = Recovery::new(&mut image, &mft, &boot, extent(), limits());
         let record = mft.read_record(&mut image, 8).unwrap();
         assert_eq!(
-            recovery.decide(&mut image, &mft, &record)[0].verdict,
+            recovery.decide(&mut image, &mft, &record, &extensions)[0].verdict,
             Verdict::NotAssessed(Unassessed::TooManyClusters)
         );
     }
@@ -2119,16 +2133,16 @@ pub(crate) mod tests {
 
     /// The decisions for record 8, which `image` holds.
     fn decisions(image: &mut MemoryImage, limits: RecoveryLimits) -> Vec<Decision> {
-        let (mut recovery, mft) = recovery(image, limits);
+        let (mut recovery, mft, extensions) = recovery(image, limits);
         let record = mft.read_record(image, 8).unwrap();
-        recovery.decide(image, &mft, &record)
+        recovery.decide(image, &mft, &record, &extensions)
     }
 
     fn refusal(image: &mut MemoryImage) -> Option<Refusal> {
         let Verdict::Recover(source) = verdict(image, 8) else {
             panic!("not recoverable before it is read");
         };
-        let (recovery, _) = recovery(image, limits());
+        let (recovery, ..) = recovery(image, limits());
         recovery.content_refusal(image, &source).unwrap()
     }
 
@@ -2228,7 +2242,7 @@ pub(crate) mod tests {
         let Verdict::Recover(source) = verdict(&mut image, 8) else {
             panic!("not recoverable before it is read");
         };
-        let (recovery, _) = recovery(&mut image, limits());
+        let (recovery, ..) = recovery(&mut image, limits());
         let output = crate::exfat_recovery::tests::scratch("ntfs-unit");
         let path = output.join("f.bin");
         let error = recovery
@@ -2250,11 +2264,14 @@ pub(crate) mod tests {
         }
         for (bytes, read) in [(4096, true), (8192, false)] {
             let mut image = one_compressed(&[(16, Some(100))], 10, 10);
-            let (mut recovery, mft) = recovery(&mut image, limits());
+            let (mut recovery, mft, extensions) = recovery(&mut image, limits());
             recovery.volume.cluster_bytes = bytes;
             recovery.bitmap.as_mut().unwrap().runs = runs_of_bitmap();
             let record = mft.read_record(&mut image, 8).unwrap();
-            let verdict = recovery.decide(&mut image, &mft, &record).remove(0).verdict;
+            let verdict = recovery
+                .decide(&mut image, &mft, &record, &extensions)
+                .remove(0)
+                .verdict;
             assert_eq!(verdict != not_read, read, "{bytes}: {verdict:?}");
         }
     }
@@ -2469,7 +2486,7 @@ pub(crate) mod tests {
         let Verdict::Recover(source) = verdict(&mut image, 8) else {
             panic!("not recoverable before it is read");
         };
-        let (recovery, _) = recovery(&mut image, limits());
+        let (recovery, ..) = recovery(&mut image, limits());
         let mut reader = Bad(image, at(201));
         assert!(recovery.extract(&mut reader, &source, None).is_ok());
     }
@@ -2593,6 +2610,100 @@ pub(crate) mod tests {
             judged(&mut image, 8, bound(64, 1)),
             [Verdict::NotAssessed(Unassessed::Extensions)]
         );
+    }
+
+    /// An extension record of `base` that is in use.
+    fn live_child(base: u64, attributes: &[Vec<u8>]) -> Vec<u8> {
+        let mut record = child(base, 0, attributes);
+        record[0x16] = FLAG_IN_USE as u8;
+        record
+    }
+
+    /// A `$FILE_NAME` in the root.
+    fn named(name: &str) -> Vec<u8> {
+        let mut value = [0u8; 66];
+        value[0] = 5;
+        value[64] = name.len() as u8;
+        value[65] = 1;
+        let value = [&value[..], &utf16(name)].concat();
+        resident(TYPE_FILE_NAME, 0, &[], &value)
+    }
+
+    /// Record 8: in use, one link, with a list and `attributes`.
+    fn linked(attributes: &[Vec<u8>]) -> (u64, Vec<u8>) {
+        let mut record = rec(FLAG_IN_USE, &[&[listing()], attributes].concat());
+        record[0x12] = 1;
+        (8, record)
+    }
+
+    /// The names and streams the listing gives with the map `Recovery::new`
+    /// makes, and the records it counts for their lists.
+    fn listed_of(image: &mut MemoryImage, limits: RecoveryLimits) -> (Vec<String>, u64) {
+        let (_, mft, extensions) = recovery(image, limits);
+        let mut found = Vec::new();
+        let summary = list_files(
+            image,
+            &mft,
+            &extensions,
+            ListLimits::new(8),
+            &mut |_, item| {
+                if let Item::Name { name, .. } | Item::Stream { name, .. } = item {
+                    found.push(String::from_utf16_lossy(name));
+                }
+            },
+        );
+        (found, summary.attribute_list)
+    }
+
+    #[test]
+    fn a_live_records_extension_records_are_mapped_names_alone_included() {
+        let data = || resident(TYPE_DATA, 0, &[], b"x");
+        // Two bases, their extension records between one another's.
+        let mut second = linked(&[data()]).1;
+        second[0x12] = 2;
+        let records = [
+            linked(&[data()]),
+            (9, live_child(12, &[named("a")])),
+            (10, live_child(8, &[named("f")])),
+            (11, live_child(12, &[named("b")])),
+            (12, second),
+        ];
+        let mut image = volume(&records, &[]);
+        let names = ["f", "a", "b"].map(String::from).to_vec();
+        assert_eq!(listed_of(&mut image, limits()), (names, 0));
+    }
+
+    #[test]
+    fn without_every_record_passed_over_a_listed_record_stays_counted() {
+        let base = || linked(&[named("f"), resident(TYPE_DATA, 0, &[], b"x")]);
+        assert_eq!(listed_of(&mut volume(&[base()], &[]), limits()).1, 0);
+        // No usable `$Bitmap`: no pass.
+        let mut image = volume(&[(6, rec(FLAG_IN_USE, &[])), base()], &[]);
+        assert_eq!(listed_of(&mut image, limits()).1, 1);
+        // A pass a bound cut short.
+        let cut = RecoveryLimits {
+            records: 16,
+            ..limits()
+        };
+        assert_eq!(listed_of(&mut volume(&[base()], &[]), cut).1, 1);
+    }
+
+    #[test]
+    fn an_extension_record_that_does_not_walk_is_mapped_and_changes_no_decision() {
+        let mut short = resident(TYPE_DATA, 0, &utf16("s"), b"x");
+        short[4] = 8;
+        // Live: what it may hold is not taken for absent.
+        let base = linked(&[named("f"), resident(TYPE_DATA, 0, &[], b"x")]);
+        let records = [base, (9, live_child(8, &[short.clone()]))];
+        assert_eq!(listed_of(&mut volume(&records, &[]), limits()).1, 1);
+        // Freed: decided as by the base alone.
+        let records = [
+            (8, rec(FREED, &[listing(), one(100)])),
+            (9, child(8, 0, &[short])),
+        ];
+        let alone = decisions(&mut volume(&records[..1], &[]), limits());
+        assert!(recovered(&alone[0].verdict));
+        assert_eq!(decisions(&mut volume(&records, &[]), limits()), alone);
     }
 
     #[test]

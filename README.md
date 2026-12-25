@@ -43,9 +43,10 @@ the measurement is linked.
 * Lists an NTFS volume's files, directories and named data streams, live and
   deleted, from its `$MFT`, and recovers a deleted one, in one piece or many,
   where every cluster is free, no other deleted file that names one of them
-  changed later, and what they hold is not zeros only, as a drive that has
-  trimmed them returns. A file NTFS compressed, and one whose run list is
-  spread over several `$MFT` records, is recovered too. Each is labelled
+  changed later or cannot be ordered against it, and what they hold is not
+  zeros only, as a drive that has trimmed them returns. A file NTFS
+  compressed, and one whose run list is spread over several `$MFT` records, is
+  recovered too. Each is labelled
   `UNVERIFIED`
   ([ADR-0037](docs/decisions/ADR-0037-ntfs-deleted-recovery.md),
   [ADR-0040](docs/decisions/ADR-0040-ntfs-compressed-and-spread.md)).
@@ -226,8 +227,10 @@ Taphonomy is early, and deliberately narrow.
 * An NTFS recovery cannot see a file written over the deleted one if that
   file's own record has since been used again; every NTFS recovery carries a
   caveat saying so. Nor can it tell that a unit of a compressed file was
-  overwritten by another compressed unit of the same shape. A name kept in
-  an extension record is not listed.
+  overwritten by another compressed unit of the same shape.
+* An NTFS file whose attributes do not fit one record is listed with what its
+  extension records hold (`ADR-0042`). Where something of it may be missing,
+  and for every deleted one, it is also counted as not listed.
 * A deleted FAT32 directory is read from its first cluster only; a
   listing that may continue past it is reported as a gap.
 * A directory nothing names is found only while its first cluster still

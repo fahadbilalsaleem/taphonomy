@@ -26,19 +26,26 @@ pub(super) fn report_listing<R: EvidenceReader>(
     counts.ntfs_reused_records += 1;
     let image_bytes = site.image_sectors.saturating_mul(SECTOR_SIZE as u64);
     let limits = RecoveryLimits::new(image_bytes);
-    let mut recovery = Recovery::new(evidence, mft, boot, site.extent, limits);
+    let (mut recovery, extensions) = Recovery::new(evidence, mft, boot, site.extent, limits);
     let partition = site.number;
     let limits = ListLimits::new(MAX_DEPTH);
-    let listed = ntfs_list::list(evidence, mft, limits, &mut |evidence, item| match item {
-        Item::Freed { record } => {
-            for decision in recovery.decide(evidence, mft, record) {
-                report_decision(
-                    evidence, &recovery, decision, partition, options, counts, sink,
-                );
-            }
-        }
-        item => sink.record(Event::NtfsEntry(&item)),
-    });
+    let listed =
+        ntfs_list::list(
+            evidence,
+            mft,
+            &extensions,
+            limits,
+            &mut |evidence, item| match item {
+                Item::Freed { record } => {
+                    for decision in recovery.decide(evidence, mft, record, &extensions) {
+                        report_decision(
+                            evidence, &recovery, decision, partition, options, counts, sink,
+                        );
+                    }
+                }
+                item => sink.record(Event::NtfsEntry(&item)),
+            },
+        );
     sink.record(Event::NtfsListed(&listed));
     if recovery.unread() > 0 {
         sink.record(Event::NtfsClaimsUnread(recovery.unread()));

@@ -6,10 +6,13 @@ Usage: ntfs-list-check.py BINARY IMAGE...
 
 For each image: runs BINARY, takes the first NTFS volume (a partition or the
 whole image), runs `fls -l -r -p -u` on it and compares the live lines' sets
-of (record, kind, size, path) and (record, stream, size, path). Two
+of (record, kind, size, path) and (record, stream, size, path). Three
 differences are expected, recognised by rule and printed: a file with no
-unnamed $DATA that fls shows only by its index rows, and a record the report
-counts for its $ATTRIBUTE_LIST.
+unnamed $DATA that fls shows only by its index rows, a record the report
+counts for its $ATTRIBUTE_LIST, and a row only fls has from a stale directory
+index: one for a record that `istat` calls not allocated, or a file or
+directory row whose name `istat` does not give the record, as a removed hard
+link leaves.
 
 For each record listed as deleted it compares names, unnamed size and stream
 names with `istat`, and every record `ils -A` lists that `istat` gives a name
@@ -157,9 +160,11 @@ def sleuth(tool, *args):
 
 
 def istat(image, start, record):
-    """A record's names, unnamed size (None without one) and stream names."""
-    names, size, streams = set(), None, set()
+    """A record's names, unnamed size (None without one), stream names, and
+    whether it is not allocated."""
+    names, size, streams, free = set(), None, set(), False
     for line in sleuth("istat", "-o", start, image, record):
+        free = free or line.startswith("Not Allocated ")
         if line.startswith("Name: "):
             names.add(line.removeprefix("Name: "))
         elif m := ISTAT_DATA.match(line):
@@ -167,7 +172,22 @@ def istat(image, start, record):
                 size = m[2]
             else:
                 streams.add(m[1])
-    return names, size, streams
+    return names, size, streams, free
+
+
+def stale(image, start, row, asked):
+    """Why a row only fls has comes from a stale directory index, or None.
+    `asked` keeps istat's answer for each record."""
+    record, kind, _, path = row
+    if record not in asked:
+        asked[record] = istat(image, start, record)
+    names, _, _, free = asked[record]
+    if free:
+        return f"a stale index row, istat calls it not allocated: {path!r}"
+    # A removed hard link: the record lives on under other names.
+    if kind in ("file", "dir") and path.rsplit("/", 1)[-1] not in names:
+        return f"a stale index row, istat gives the record no such name: {path!r}"
+    return None
 
 
 def check_deleted(name, image, start, ours, long_listed):
@@ -177,7 +197,7 @@ def check_deleted(name, image, start, ours, long_listed):
         if record in long_listed:
             print(f"  not compared {name}: record {record} is counted for its $ATTRIBUTE_LIST")
             continue
-        names, size, streams = istat(image, start, record)
+        names, size, streams, _ = istat(image, start, record)
         for extra in sorted(names - entry["names"]):
             if entry["names"] and DOS_NAME.fullmatch(extra):
                 passed_over += 1
@@ -262,7 +282,7 @@ def check(binary, image, truth=None):
         print(f"FAIL {name}: fls did not run: {error}")
         return False
     shown = {row[0] for row in theirs if row[1] != "stream"}
-    failures = []
+    failures, asked = [], {}
     for side, row in sorted(
         [("report", r) for r in ours - theirs] + [("fls", r) for r in theirs - ours]
     ):
@@ -271,6 +291,8 @@ def check(binary, image, truth=None):
             why = "counted for its $ATTRIBUTE_LIST"
         elif (side, kind, size) == ("report", "file", "no data") and record in indexed - shown:
             why = "no unnamed $DATA, fls shows its index rows"
+        elif side == "fls" and (why := stale(image, start, row, asked)):
+            pass
         else:
             failures.append(f"only in {side}: {row!r}")
             continue

@@ -9,6 +9,15 @@ history.
 
 ### Added
 
+- An NTFS record with an `$ATTRIBUTE_LIST` is listed with the names, streams
+  and sizes its extension records hold, live and deleted, and a folder whose
+  name lies there names what is below it (`ADR-0042`). A live one of which
+  nothing can be missing is no longer counted in `NTFS records not listed`;
+  the entries below that say such records are counted describe the stages
+  before this one. `ntfs_recovery::Recovery::new` returns the map of
+  extension records beside itself, and `decide` and `ntfs_list::list` take
+  it.
+
 - A deleted NTFS file that is compressed, or whose run list is spread over
   several `$MFT` records, is recovered (`ADR-0040`). A compressed stream is
   decompressed unit by unit; with `--recover` every unit is tried before a

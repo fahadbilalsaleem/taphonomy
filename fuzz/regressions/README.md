@@ -28,3 +28,6 @@ checked against (`0994dd7`; the sites are the same as at `2bc7a76`).
   record 0 holds a resident `$ATTRIBUTE_LIST`, and record 1 the second piece
   (`ADR-0041`). It reaches the following of a further piece; it was made for
   no refusal.
+- `ntfs_mft-names-in-extensions.seed`: an NTFS volume with a live and a freed
+  record that each take their name from an extension record (`ADR-0042`). It
+  reaches the merging of both; it was made for no refusal.

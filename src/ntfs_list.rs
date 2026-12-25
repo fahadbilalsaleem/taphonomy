@@ -5,8 +5,11 @@
 //! index, by reading parent records; only the last parent resolved is kept.
 //! A base record that is not in use still holds its attributes and is listed
 //! as deleted; after its lines it is handed to the visitor, which may recover
-//! its content (`ntfs_recovery`). No `$ATTRIBUTE_LIST` is followed: what the
-//! base record holds is listed and the record is counted as not listed.
+//! its content (`ntfs_recovery`). A record with an `$ATTRIBUTE_LIST` is listed
+//! with the extension records that name it; the list itself is not read. Where
+//! something of it may be missing it is counted as not listed (`ADR-0042`).
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::evidence::EvidenceReader;
 use crate::filesystem::{le_u16, le_u64};
@@ -53,7 +56,7 @@ impl ListLimits {
 pub enum Size {
     Bytes(u64),
     NoData,
-    /// Held in another record, which is not read.
+    /// Held in another record, which was not found or not read.
     Unknown,
 }
 
@@ -94,7 +97,8 @@ pub struct ListSummary {
     pub unused: u64,
     pub unwritten: u64,
     pub extension: u64,
-    /// In-use base records with no name and no `$ATTRIBUTE_LIST`.
+    /// In-use base records with no name in them or their extension records,
+    /// not counted for an `$ATTRIBUTE_LIST`.
     pub nameless: u64,
     /// Orphan lines of live records; deleted ones are not counted.
     pub orphans: u64,
@@ -199,17 +203,13 @@ fn parse(record: &MftRecord) -> Result<Parsed, String> {
 /// names only where there is no other.
 fn listed_names(names: &[Name]) -> Vec<&Name> {
     let only_dos = names.iter().all(|n| n.namespace == NAMESPACE_DOS);
-    let mut listed: Vec<&Name> = Vec::new();
-    for name in names {
-        if (only_dos || name.namespace != NAMESPACE_DOS)
-            && !listed
-                .iter()
-                .any(|l| l.parent == name.parent && l.units == name.units)
-        {
-            listed.push(name);
-        }
-    }
-    listed
+    // A set: many extension records can give one record very many names.
+    let mut seen = BTreeSet::new();
+    names
+        .iter()
+        .filter(|n| only_dos || n.namespace != NAMESPACE_DOS)
+        .filter(|n| seen.insert((n.parent, n.units.as_slice())))
+        .collect()
 }
 
 /// The name a directory is called by in a path: Win32 and DOS, Win32, POSIX,
@@ -237,9 +237,125 @@ enum Unloaded {
     Extension,
 }
 
+/// The extension records of a volume, by the base record each names
+/// (`ADR-0042`). Whether one is tied to it is judged with the base in hand.
+#[derive(Default)]
+pub struct Extensions {
+    /// The base's number and the extension's, sorted once all are in.
+    pub(crate) pairs: Vec<(u64, u64)>,
+    /// The most for one base.
+    pub(crate) max: usize,
+    /// Every record of `$MFT` was passed over, so none is missing here.
+    pub(crate) whole: bool,
+}
+
+impl Extensions {
+    /// The entries to read for `base`, none without an `$ATTRIBUTE_LIST`;
+    /// `None` if more than the bound name it.
+    fn range(&self, base: &MftRecord) -> Option<&[(u64, u64)]> {
+        let listed = base
+            .attributes()
+            .map_while(Result::ok)
+            .any(|a| a.type_code == TYPE_ATTRIBUTE_LIST);
+        if !listed {
+            return Some(&[]);
+        }
+        let from = self.pairs.partition_point(|&(b, _)| b < base.number);
+        let to = self.pairs.partition_point(|&(b, _)| b <= base.number);
+        (to - from <= self.max).then(|| &self.pairs[from..to])
+    }
+
+    /// Hands `each` every extension record tied to `base`, one at a time, and
+    /// `None` for an entry that does not read. Tied is: it names this base,
+    /// and both are in use with one sequence number, or both freed and the
+    /// base has the one that freeing leaves (`ADR-0040` Decision C). `false`,
+    /// and nothing read, if more than the bound name `base`.
+    pub(crate) fn tied<R: EvidenceReader>(
+        &self,
+        reader: &mut R,
+        mft: &Mft,
+        base: &MftRecord,
+        each: &mut dyn FnMut(Option<MftRecord>),
+    ) -> bool {
+        let Some(range) = self.range(base) else {
+            return false;
+        };
+        let in_use = base.header.in_use();
+        for &(_, number) in range {
+            let Ok(record) = mft.read_record(reader, number) else {
+                each(None);
+                continue;
+            };
+            let Some((named, sequence)) = record.header.base else {
+                continue;
+            };
+            let wanted = if in_use {
+                sequence
+            } else {
+                freed_sequence(sequence)
+            };
+            if named == base.number
+                && record.header.in_use() == in_use
+                && wanted == base.header.sequence
+            {
+                each(Some(record));
+            }
+        }
+        true
+    }
+}
+
+/// Adds to `parsed` what the extension records tied to `record` hold, each one
+/// whole or not at all. `false` if one was not read, does not parse or gives a
+/// stream a second size, or there are too many (`ADR-0042` Decisions B and E).
+fn merge<R: EvidenceReader>(
+    reader: &mut R,
+    mft: &Mft,
+    record: &MftRecord,
+    parsed: &mut Parsed,
+    extensions: &Extensions,
+) -> bool {
+    // By name, so that many records cost no square of their streams.
+    let mut at: BTreeMap<Vec<u16>, usize> = parsed
+        .streams
+        .iter()
+        .enumerate()
+        .map(|(place, (name, _))| (name.clone(), place))
+        .collect();
+    let mut all = true;
+    let within = extensions.tied(reader, mft, record, &mut |extension| {
+        let Some(other) = extension.and_then(|e| parse(&e).ok()) else {
+            all = false;
+            return;
+        };
+        let second = other.streams.iter().any(|(name, size)| {
+            *size != Size::Unknown
+                && at
+                    .get(name)
+                    .is_some_and(|&i| parsed.streams[i].1 != Size::Unknown)
+        });
+        if second {
+            all = false;
+            return;
+        }
+        for (name, size) in other.streams {
+            match at.get(&name) {
+                None => {
+                    at.insert(name.clone(), parsed.streams.len());
+                    parsed.streams.push((name, size));
+                }
+                Some(&i) if size != Size::Unknown => parsed.streams[i].1 = size,
+                Some(_) => {}
+            }
+        }
+        parsed.names.extend(other.names);
+    });
+    within && all
+}
+
 /// Reads base record `number`: one in use, or with `freed` also one that is
 /// not. The header decides before any attribute is parsed. A freed extension
-/// record is `NotInUse`.
+/// record is `NotInUse`. What it holds in extension records is `merge`'s.
 fn load<R: EvidenceReader>(
     reader: &mut R,
     mft: &Mft,
@@ -286,14 +402,15 @@ type Resolved = Result<Vec<Vec<u16>>, (&'static str, u64)>;
 /// by different rules.
 type Key = ((u64, u16), bool);
 
-struct Paths {
+struct Paths<'e> {
     limits: ListLimits,
+    extensions: &'e Extensions,
     reads: u64,
     /// The last parent resolved: siblings follow one another.
     last: Option<(Key, Resolved)>,
 }
 
-impl Paths {
+impl Paths<'_> {
     /// The path of the directory `reference` names for a live or a `deleted`
     /// name, or `None` if the bound on parent reads is reached.
     fn resolve<R: EvidenceReader>(
@@ -328,14 +445,15 @@ impl Paths {
                 return None;
             }
             self.reads += 1;
-            let (header, parsed) = match load(reader, mft, number, deleted) {
-                Ok((record, parsed)) => (record.header, parsed),
+            let (record, mut parsed) = match load(reader, mft, number, deleted) {
+                Ok(loaded) => loaded,
                 Err(Unloaded::Unwritten | Unloaded::Unused) => return fail("unused"),
                 Err(Unloaded::NotRead(_)) => return fail("not read"),
                 Err(Unloaded::Refused { .. }) => return fail("refused"),
                 Err(Unloaded::NotInUse) => return fail("not in use"),
                 Err(Unloaded::Extension) => return fail("not a directory"),
             };
+            let header = record.header;
             if number == ROOT && !header.in_use() {
                 return fail("not in use");
             }
@@ -354,6 +472,14 @@ impl Paths {
                 path.reverse();
                 return Some(Ok(path));
             }
+            // Its name, or a better one, may lie in an extension record; each
+            // of those is a parent record read too.
+            let more = self.extensions.range(&record).map_or(0, <[_]>::len);
+            self.reads = self.reads.saturating_add(more as u64);
+            if self.reads > self.limits.parent_reads {
+                return None;
+            }
+            merge(reader, mft, &record, &mut parsed, self.extensions);
             let Some(name) = path_name(parsed.names) else {
                 return fail("no name");
             };
@@ -381,15 +507,15 @@ fn counted<R>(
     visit(reader, Item::Counted { record, reason });
 }
 
-struct Lister<'a, 'v, R> {
-    paths: Paths,
+struct Lister<'a, 'v, 'e, R> {
+    paths: Paths<'e>,
     summary: ListSummary,
     visit: &'a mut Visit<'v, R>,
     /// Record 5 is a directory the paths can end at, or is already counted.
     root_settled: bool,
 }
 
-impl<R: EvidenceReader> Lister<'_, '_, R> {
+impl<R: EvidenceReader> Lister<'_, '_, '_, R> {
     /// Lists one record. `None` if the bound on parent reads ended it.
     fn record(&mut self, reader: &mut R, mft: &Mft, number: u64) -> Option<()> {
         let root = number == ROOT;
@@ -411,12 +537,25 @@ impl<R: EvidenceReader> Lister<'_, '_, R> {
                 let tally = &mut self.summary.unreadable;
                 counted(reader, self.visit, tally, number, &reason);
             }
-            Ok((record, parsed)) => {
+            Ok((record, mut parsed)) => {
                 let header = record.header;
                 let directory = header.is_directory();
                 let deleted = !header.in_use();
-                self.root_settled |= root && (parsed.attribute_list || (directory && !deleted));
+                let extensions = self.paths.extensions;
+                let all = merge(reader, mft, &record, &mut parsed, extensions);
                 let data = parsed.streams.iter().find(|(name, _)| name.is_empty());
+                // `ADR-0042` Decision D: nothing of it can be elsewhere.
+                let whole = extensions.whole
+                    && all
+                    && parsed.names.len() == usize::from(header.link_count)
+                    && (directory || data.is_some())
+                    && parsed
+                        .streams
+                        .iter()
+                        .all(|(_, size)| matches!(size, Size::Bytes(_)));
+                // A deleted record's parts may have been used again.
+                let counted_for_list = parsed.attribute_list && (deleted || !whole);
+                self.root_settled |= root && (counted_for_list || (directory && !deleted));
                 let size = match data {
                     Some(&(_, size)) => Some(size),
                     None if directory => None,
@@ -425,7 +564,7 @@ impl<R: EvidenceReader> Lister<'_, '_, R> {
                 };
                 // Record 5's own name is the root itself.
                 if !root {
-                    if parsed.names.is_empty() && !parsed.attribute_list && !deleted {
+                    if parsed.names.is_empty() && !counted_for_list && !deleted {
                         self.summary.nameless += 1;
                     }
                     let names = &parsed.names;
@@ -443,7 +582,7 @@ impl<R: EvidenceReader> Lister<'_, '_, R> {
                     };
                     (self.visit)(reader, item);
                 }
-                if parsed.attribute_list {
+                if counted_for_list {
                     let tally = &mut self.summary.attribute_list;
                     counted(reader, self.visit, tally, number, "has an $ATTRIBUTE_LIST");
                 }
@@ -488,10 +627,12 @@ impl<R: EvidenceReader> Lister<'_, '_, R> {
     }
 }
 
-/// Lists `mft`, one item at a time in record order.
+/// Lists `mft`, one item at a time in record order, each record with what
+/// `extensions` holds of it.
 pub fn list<R: EvidenceReader>(
     reader: &mut R,
     mft: &Mft,
+    extensions: &Extensions,
     limits: ListLimits,
     visit: &mut Visit<'_, R>,
 ) -> ListSummary {
@@ -501,6 +642,7 @@ pub fn list<R: EvidenceReader>(
     let mut lister = Lister {
         paths: Paths {
             limits,
+            extensions,
             reads: 0,
             last: None,
         },
@@ -677,9 +819,18 @@ mod tests {
         mft: &Mft,
         limits: ListLimits,
     ) -> (Vec<String>, ListSummary) {
+        run_mapped(reader, mft, &Extensions::default(), limits)
+    }
+
+    fn run_mapped<R: EvidenceReader>(
+        reader: &mut R,
+        mft: &Mft,
+        extensions: &Extensions,
+        limits: ListLimits,
+    ) -> (Vec<String>, ListSummary) {
         let mut lines = Vec::new();
         // A freed record's hand-over is not a line.
-        let summary = list(reader, mft, limits, &mut |_, item| {
+        let summary = list(reader, mft, extensions, limits, &mut |_, item| {
             if !matches!(item, Item::Freed { .. }) {
                 lines.push(line(item));
             }
@@ -1256,11 +1407,17 @@ mod tests {
             ..ListLimits::new(128)
         };
         let mut handed = Vec::new();
-        list(&mut image, &mft, limits, &mut |_, item| {
-            if let Item::Freed { record } = item {
-                handed.push(record.number);
-            }
-        });
+        list(
+            &mut image,
+            &mft,
+            &Extensions::default(),
+            limits,
+            &mut |_, item| {
+                if let Item::Freed { record } = item {
+                    handed.push(record.number);
+                }
+            },
+        );
         handed
     }
 
@@ -1459,5 +1616,288 @@ mod tests {
         );
         assert_eq!(summary.stopped, Some(("$MFT's map breaks off", 8)));
         assert_eq!(summary.not_visited, 4);
+    }
+
+    // Extension records (`ADR-0042`). A volume here has no usable `$Bitmap`,
+    // so the map of them is built by hand.
+
+    fn links(mut record: Vec<u8>, count: u16) -> Vec<u8> {
+        record[0x12..0x14].copy_from_slice(&count.to_le_bytes());
+        record
+    }
+
+    /// An extension record of `base`, named with `sequence`.
+    fn ext(flags: u16, base: u64, sequence: u16, attributes: &[Vec<u8>]) -> Vec<u8> {
+        let mut record = rec(flags, attributes);
+        let reference = base | u64::from(sequence) << 48;
+        record[0x20..0x28].copy_from_slice(&reference.to_le_bytes());
+        record
+    }
+
+    fn map(max: usize, pairs: &[(u64, u64)], whole: bool) -> Extensions {
+        let mut pairs = pairs.to_vec();
+        pairs.sort_unstable();
+        Extensions { pairs, max, whole }
+    }
+
+    fn mapped(records: &[(u64, Vec<u8>)], extensions: &Extensions) -> (Vec<String>, ListSummary) {
+        mapped_to(records, extensions, MAX_PARENT_READS)
+    }
+
+    fn mapped_to(
+        records: &[(u64, Vec<u8>)],
+        extensions: &Extensions,
+        parent_reads: u64,
+    ) -> (Vec<String>, ListSummary) {
+        let mut image = volume(16, records);
+        let mft = open(&mut image);
+        let limits = ListLimits {
+            parent_reads,
+            ..ListLimits::new(128)
+        };
+        run_mapped(&mut image, &mft, extensions, limits)
+    }
+
+    /// One cluster of a non-resident `$DATA`, from cluster `vcn` of its stream.
+    fn part(name: &str, vcn: u64) -> Vec<u8> {
+        let sizes = (4096, 99, 99);
+        let name = utf16(name);
+        non_resident_attribute(TYPE_DATA, &name, (vcn, vcn), sizes, &[0x11, 1, 1, 0])
+    }
+
+    #[test]
+    fn a_live_record_is_listed_with_its_extension_records_in_record_order() {
+        let records = [
+            (8, links(rec(FILE, &[list_attribute(), stream("a", 1)]), 2)),
+            (9, ext(FILE, 8, 0, &[name(5, WIN32, "x"), content(3)])),
+            (10, ext(FILE, 8, 0, &[name(5, WIN32, "y"), stream("s", 4)])),
+        ];
+        let (lines, summary) = mapped(&records, &map(4, &[(8, 10), (8, 9)], true));
+        assert_eq!(lines, ["8 f 3 /x", "8 f 3 /y", "8 s 1 a", "8 s 4 s"]);
+        assert_eq!((summary.attribute_list, summary.extension), (0, 2));
+    }
+
+    #[test]
+    fn a_live_record_is_counted_where_something_of_it_may_be_elsewhere() {
+        // Record 8 lists and holds `base`; record 9 holds `more`.
+        let counted = |flags, base: &[Vec<u8>], count, more: &[Vec<u8>], whole| {
+            let attributes = [&[list_attribute()], base].concat();
+            let records = [
+                (8, links(rec(flags, &attributes), count)),
+                (9, ext(FILE, 8, 0, more)),
+            ];
+            mapped(&records, &map(4, &[(8, 9)], whole)).1.attribute_list
+        };
+        let file = [name(5, WIN32, "f"), content(1)];
+        let bare = [name(5, WIN32, "f")];
+        let other = [stream("s", 1)];
+        assert_eq!(counted(FILE, &file, 1, &other, true), 0);
+        // The map may lack a record.
+        assert_eq!(counted(FILE, &file, 1, &other, false), 1);
+        // A name is missing.
+        assert_eq!(counted(FILE, &file, 2, &other, true), 1);
+        // A DOS name is a link of its own.
+        let pair = [name(5, DOS, "F~1"), name(5, WIN32, "f"), content(1)];
+        assert_eq!(counted(FILE, &pair, 2, &other, true), 0);
+        // A file needs an unnamed stream; a directory needs none.
+        assert_eq!(counted(FILE, &bare, 1, &other, true), 1);
+        assert_eq!(counted(DIR, &bare, 1, &other, true), 0);
+        // Every stream found needs its size.
+        assert_eq!(counted(FILE, &bare, 1, &[part("", 1)], true), 1);
+        assert_eq!(counted(FILE, &file, 1, &[part("s", 1)], true), 1);
+        assert_eq!(counted(DIR, &bare, 1, &[part("s", 1)], true), 1);
+        // The first extent gives the size a later one does not.
+        let later = [name(5, WIN32, "f"), part("", 1)];
+        assert_eq!(counted(FILE, &later, 1, &[part("", 0)], true), 0);
+        // A deleted record's parts may have been used again.
+        let records = [
+            (
+                8,
+                links(rec(FREED, &[list_attribute(), bare[0].clone()]), 1),
+            ),
+            (9, ext(FREED, 8, 0, &[content(1)])),
+        ];
+        let (lines, summary) = mapped(&records, &map(4, &[(8, 9)], true));
+        assert_eq!(lines[0], "8 deleted f 1 /f");
+        assert_eq!(summary.attribute_list, 1);
+    }
+
+    #[test]
+    fn an_extension_record_that_does_not_merge_adds_nothing_and_takes_no_line_away() {
+        let damaged = resident(TYPE_FILE_NAME, 0, &[], &[0; 8]);
+        for second in [
+            // It does not parse.
+            vec![name(5, WIN32, "y"), damaged],
+            // It gives the unnamed stream a second size.
+            vec![name(5, WIN32, "y"), stream("s", 1), content(2)],
+        ] {
+            let attributes = [list_attribute(), name(5, WIN32, "x"), content(1)];
+            let records = [
+                (8, links(rec(FILE, &attributes), 1)),
+                (9, ext(FILE, 8, 0, &second)),
+                (10, ext(FILE, 8, 0, &[stream("t", 2)])),
+            ];
+            let (lines, _) = mapped(&records, &map(4, &[(8, 9), (8, 10)], true));
+            assert_eq!(
+                lines,
+                ["8 f 1 /x", "8 s 2 t", "8 counted has an $ATTRIBUTE_LIST"]
+            );
+        }
+    }
+
+    #[test]
+    fn an_extension_record_that_does_not_read_leaves_its_base_counted() {
+        let attributes = [list_attribute(), name(5, WIN32, "x"), content(1)];
+        let records = [
+            (8, links(rec(FILE, &attributes), 1)),
+            (9, ext(FILE, 8, 0, &[stream("s", 1)])),
+        ];
+        let mut image = volume(16, &records);
+        let mft = open(&mut image);
+        let at = extent().start_byte().unwrap() + 4 * 4096 + 9 * RECORD as u64;
+        let mut reader = Failing { image, at };
+        let extensions = map(4, &[(8, 9)], true);
+        let (lines, summary) = run_mapped(&mut reader, &mft, &extensions, ListLimits::new(128));
+        assert_eq!(lines[..2], ["8 f 1 /x", "8 counted has an $ATTRIBUTE_LIST"]);
+        assert_eq!((summary.attribute_list, summary.unreadable), (1, 1));
+    }
+
+    #[test]
+    fn past_the_bound_for_one_base_nothing_of_it_is_merged() {
+        let records = [
+            (
+                6,
+                links(rec(DIR, &[list_attribute(), name(5, WIN32, "d")]), 1),
+            ),
+            (7, rec(FILE, &[name(6, WIN32, "f")])),
+            (9, ext(FILE, 6, 0, &[stream("s", 1)])),
+            (10, ext(FILE, 6, 0, &[stream("t", 1)])),
+        ];
+        let pairs = [(6, 9), (6, 10)];
+        // Nothing read, so nothing charged: the reads are those of the base.
+        let (lines, summary) = mapped_to(&records, &map(1, &pairs, true), 3);
+        assert_eq!(
+            lines,
+            [
+                "6 d - /d",
+                "6 counted has an $ATTRIBUTE_LIST",
+                "7 f none /d/f"
+            ]
+        );
+        assert_eq!(summary.stopped, None);
+        let (lines, summary) = mapped(&records, &map(2, &pairs, true));
+        assert_eq!(lines, ["6 d - /d", "6 s 1 s", "6 s 1 t", "7 f none /d/f"]);
+        assert_eq!(summary.attribute_list, 0);
+    }
+
+    #[test]
+    fn only_a_tied_extension_record_is_merged() {
+        // Record 8, of sequence number 4, and record 9 with a stream.
+        let merged = |base, extension, (named, sequence): (u64, u16), listed| {
+            let mut attributes = vec![name(5, WIN32, "f"), content(1)];
+            if listed {
+                attributes.insert(0, list_attribute());
+            }
+            let records = [
+                (8, seq(rec(base, &attributes), 4)),
+                (9, ext(extension, named, sequence, &[stream("s", 1)])),
+            ];
+            let (lines, _) = mapped(&records, &map(4, &[(8, 9)], true));
+            lines.iter().any(|line| line.contains(" s 1 s"))
+        };
+        assert!(merged(FILE, FILE, (8, 4), true));
+        assert!(!merged(FILE, FILE, (8, 3), true));
+        assert!(merged(FREED, FREED, (8, 3), true));
+        assert!(!merged(FREED, FREED, (8, 4), true));
+        // A freed record that names a live base, and a live one a freed base.
+        assert!(!merged(FILE, FREED, (8, 4), true));
+        assert!(!merged(FREED, FILE, (8, 3), true));
+        // It names another record; the base has no list.
+        assert!(!merged(FILE, FILE, (12, 4), true));
+        assert!(!merged(FILE, FILE, (8, 4), false));
+    }
+
+    #[test]
+    fn a_deleted_name_in_the_base_and_in_an_extension_record_is_one_line() {
+        let base = rec(FREED, &[list_attribute(), name(5, WIN32, "f")]);
+        let records = [
+            (8, seq(base, 4)),
+            (9, ext(FREED, 8, 3, &[name(5, WIN32, "f"), content(1)])),
+        ];
+        let (lines, _) = mapped(&records, &map(4, &[(8, 9)], true));
+        assert_eq!(
+            lines,
+            ["8 deleted f 1 /f", "8 counted has an $ATTRIBUTE_LIST"]
+        );
+    }
+
+    #[test]
+    fn a_parent_is_named_by_its_extension_records_too() {
+        for (parent, flags, sequence, reference, want) in [
+            (DIR, FILE, 0, 0, "7 f none /d/f"),
+            (FREED_DIR, FREED, 4, 3, "7 deleted f none /d/f"),
+        ] {
+            let records = [
+                (6, seq(rec(parent, &[list_attribute()]), sequence)),
+                (7, rec(flags, &[name_at(6, reference, "f")])),
+                (9, ext(flags, 6, reference, &[name(5, WIN32, "d")])),
+            ];
+            let (lines, _) = mapped(&records, &map(4, &[(6, 9)], true));
+            assert!(lines.iter().any(|line| line == want), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_parents_extension_records_are_parent_reads() {
+        let whole = map(4, &[(6, 9)], true);
+        let stopped = Some(("the bound on parent records read", 7));
+        // Record 6's own line reads the root; record 7's path reads record 6,
+        // its extension record and the root.
+        let records = [
+            (6, rec(DIR, &[list_attribute()])),
+            (7, rec(FILE, &[name(6, WIN32, "f")])),
+            (9, ext(FILE, 6, 0, &[name(5, WIN32, "d")])),
+        ];
+        assert_eq!(mapped_to(&records, &whole, 4).1.stopped, None);
+        assert_eq!(mapped_to(&records, &whole, 3).1.stopped, stopped);
+        // Charged before they are read: a parent they give no name is not
+        // judged past the bound.
+        let records = [
+            (6, rec(DIR, &[list_attribute()])),
+            (7, rec(FILE, &[name(6, WIN32, "f")])),
+            (9, ext(FILE, 6, 0, &[stream("s", 1)])),
+        ];
+        assert_eq!(mapped_to(&records, &whole, 1).1.stopped, stopped);
+    }
+
+    #[test]
+    fn a_root_or_a_parent_that_is_no_directory_reads_no_extension_record() {
+        for (number, parent, want) in [
+            (ROOT, DIR, "6 f none /f"),
+            (7, FILE, "6 f none orphan(not a directory r7) f"),
+        ] {
+            let records = [
+                (number, rec(parent, &[list_attribute()])),
+                (6, rec(FILE, &[name(number, WIN32, "f")])),
+                (9, ext(FILE, number, 0, &[stream("s", 1)])),
+            ];
+            let (lines, summary) = mapped_to(&records, &map(4, &[(number, 9)], true), 1);
+            assert!(lines.iter().any(|line| line == want), "{lines:?}");
+            assert_eq!(summary.stopped, None);
+        }
+    }
+
+    #[test]
+    fn a_whole_record_counts_as_any_other_for_the_root_and_the_nameless() {
+        // A root that is a file, whole: not counted for its list, so counted
+        // as unusable.
+        let attributes = [list_attribute(), name(5, 3, "."), content(1)];
+        let records = [(ROOT, links(rec(FILE, &attributes), 1))];
+        let (_, summary) = mapped(&records, &map(4, &[], true));
+        assert_eq!((summary.attribute_list, summary.root_unusable), (0, 1));
+        // `$MFT`'s own record is nameless too.
+        let records = [(6, rec(FILE, &[list_attribute(), content(1)]))];
+        let (_, summary) = mapped(&records, &map(4, &[], true));
+        assert_eq!((summary.attribute_list, summary.nameless), (0, 2));
     }
 }

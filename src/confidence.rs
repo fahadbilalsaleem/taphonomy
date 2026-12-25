@@ -26,8 +26,10 @@ use std::fmt;
 /// `ADR-0003` section 4.1 assigns exactly one level to every artifact.
 /// `ADR-0014` Decision A: a FAT32 artifact's level is always
 /// [`Confidence::Reconstructed`]; `ADR-0022` Decision A: an exFAT
-/// artifact's is always [`Confidence::Unverified`]. In both, a digest match
-/// is reported on the validator axis rather than raising the level.
+/// artifact's is always [`Confidence::Unverified`], and so is an NTFS one's
+/// (`ADR-0037`); a photo found by its content is
+/// [`Confidence::Reconstructed`] (`ADR-0036`). In all, a digest match is
+/// reported on the validator axis rather than raising the level.
 ///
 /// Two variants. The other four levels are absent because no code path
 /// produces them, not because they were overlooked: `ADR-0014` section 3
