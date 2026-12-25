@@ -6,7 +6,7 @@
 
 **Project:** Taphonomy
 **Document:** Architecture Specification
-**Version:** 0.4.2
+**Version:** 0.5.0
 **Status:** Partly implemented; see section 47
 **Last Updated:** 2026-12-25
 

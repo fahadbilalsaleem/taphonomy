@@ -1,8 +1,8 @@
 # Taphonomy Project Specification
 
 **Project:** Taphonomy
-**Status:** Active development; M15 complete
-**Version:** 0.4.2
+**Status:** Active development; M16 complete
+**Version:** 0.5.0
 **Owner:** Fahad Bilal Saleem
 **Repository:** <https://github.com/fahadbilalsaleem/taphonomy>
 **Primary Environment:** Linux via WSL2 on Windows
@@ -345,35 +345,40 @@ A Taphonomy feature is complete only when:
 This section is descriptive (`ADR-0011` Decision B): where it disagrees with
 the code, it is wrong.
 
-Taphonomy opens a disk image read-only and hashes every byte, parses its
-MBR partition table against the image's true size, and identifies each
-partition's filesystem from its structure. On a FAT32 volume it reads every
-directory the root reaches, a deleted one from its first cluster alone, and
-then searches the clusters it did not reach for directories nothing names.
-It recovers a file whose implied run is entirely free and refuses one whose
-run reaches a cluster in use. On an exFAT volume it reads every directory
-and live file, decides each deleted file in two phases, and with
-`--recover` recovers those that meet the conditions of `ADR-0022`. With
-`--output` each artifact is written, read back and verified; with
-`--reference-digest` it is compared against the operator's digest. A FAT32
-artifact is `RECONSTRUCTED` and an exFAT artifact `UNVERIFIED`, the two
-levels `ADR-0003`'s model leaves reachable, and every run states what it
-did not analyse. With `--carve` it also finds whole baseline and extended
-sequential JPEGs by their content at sector starts, with no filesystem,
-each `RECONSTRUCTED` (`ADR-0036`).
+Taphonomy opens a disk image read-only and hashes every byte, parses its MBR
+or GPT partition table against the image's true size, and identifies each
+partition's filesystem from its structure. On a FAT12, FAT16 or FAT32 volume
+it reads every directory the root reaches, a deleted one from its first
+cluster alone, and then searches the clusters it did not reach for
+directories nothing names. It recovers a file whose implied run is entirely
+free and shared with no other deleted entry (`ADR-0026`), and refuses one
+whose run reaches a cluster in use. On an exFAT volume it reads every
+directory and live file, decides each deleted file in two phases, and with
+`--recover` recovers those that meet the conditions of `ADR-0022`. On an
+NTFS volume it lists the live and deleted files that the `$MFT` records
+hold, and with `--recover` recovers the deleted ones that meet the
+conditions of `ADR-0037` and `ADR-0040`. With `--output` each artifact is
+written, read back and verified; with `--reference-digest` it is compared
+against the operator's digest. A FAT artifact is `RECONSTRUCTED` and an
+exFAT or NTFS artifact `UNVERIFIED`, the two levels `ADR-0003`'s model
+leaves reachable, and every run states what it did not analyse. With
+`--carve` it also finds whole 8-bit baseline and extended sequential JPEGs
+by their content at sector starts, with no filesystem, each `RECONSTRUCTED`
+(`ADR-0036`).
 
 Milestones M1 to M9 of `ADR-0002` section 8 are complete. M10 added the
-output path (`ADR-0015`), M11 the reading of every directory
-(`ADR-0016`), and M12 the search for orphaned directories (`ADR-0017`).
-M13 added the shared artifact writer (`ADR-0020`), M14 the reading of
-exFAT volumes (`ADR-0021`), and M15 the recovery of deleted exFAT files
-(`ADR-0022`), accepted on 2026-11-19 (Appendix F).
+output path (`ADR-0015`), M11 the reading of every directory (`ADR-0016`),
+and M12 the search for orphaned directories (`ADR-0017`). M13 added the
+shared artifact writer (`ADR-0020`), M14 the reading of exFAT volumes
+(`ADR-0021`), and M15 the recovery of deleted exFAT files (`ADR-0022`),
+accepted on 2026-11-19 (Appendix F). M16 added the files inside deleted
+exFAT directories (`ADR-0029`).
 
-The test fixtures are 32 disk images that `scripts/generate-fixtures.sh`
+The test fixtures are 39 disk images that `scripts/generate-fixtures.sh`
 generates from ordinary filesystem tools, byte-identical on every build,
 and EXP-0009's two exFAT images, which Windows made: they are committed
 compressed in `fixtures/exfat/` and expanded by the same script. The
-digests of all 34 are committed in `fixtures/partition/MANIFEST.sha256`.
+digests of all 41 are committed in `fixtures/partition/MANIFEST.sha256`.
 EXP-0008 measured the tool
 against three NIST CFReDS deleted-file-recovery images and The Sleuth Kit:
 every file it recovered from their FAT32 partitions equals the sectors NIST
@@ -391,10 +396,10 @@ Against the phases of section 8:
 | 0 Foundation | Done |
 | 1 Safe device discovery | Not started: the tool reads disk images, and physical devices are outside its current scope |
 | 2 Evidence acquisition | Not started, for the same reason |
-| 3 Evidence inspection | Done for MBR partition tables and the FAT family's identification |
+| 3 Evidence inspection | Done for MBR and GPT partition tables and for identifying the FAT family, exFAT and NTFS |
 | 4 First recovery engine | Done for FAT12, FAT16, FAT32 and exFAT |
 | 5 Recovery laboratory | In part: deletion, two fragmentation arrangements, single-field corruption and known-good files are fixtures; filesystem-wide corruption and partial damage are not |
-| 6 Additional filesystems | In part: exFAT, FAT12 and FAT16 are read and recovered from; on NTFS live and deleted files are listed and deleted ones recovered; among what is left out are encrypted streams, content behind a reparse point and, with `--recover`, clusters of zeros only, and `docs/development/KNOWN_ISSUES.md` lists every case |
+| 6 Additional filesystems | In part: exFAT, FAT12 and FAT16 are read and recovered from; on NTFS live and deleted files are listed and deleted ones recovered; among what is left out are encrypted streams, content behind a reparse point and, with `--recover`, clusters of zeros only, and `docs/development/KNOWN_ISSUES.md` lists the known cases |
 | 7 Specialized recovery | Not started |
 
 Against the development sequence the project began with:
@@ -404,13 +409,15 @@ Against the development sequence the project began with:
 3. ~~Build a synthetic evidence laboratory.~~ Done.
 4. ~~Implement one narrowly defined recovery capability.~~ Done.
 5. Validate recovery accuracy, including false positives. In part: the
-   characteristic false positive is measured on fixtures, and EXP-0008 on
-   three NIST images.
+   characteristic false positive is measured on fixtures, EXP-0008 is on
+   three NIST images, and the README gives the later figures for exFAT and
+   NTFS on NIST's.
 6. Add regression, property, integration, and fuzz testing where
-   appropriate. In part: regression and integration tests exist; property
-   and fuzz tests do not.
+   appropriate. In part: regression, integration and fuzz tests exist
+   (`ADR-0023`); property tests do not.
 7. Expand recovery capabilities based on research and measured results.
-   Under way: M10 to M15.
+   M10 to M16 are done; under way: NTFS (`ADR-0032` to `ADR-0035`, `ADR-0037`,
+   `ADR-0040` to `ADR-0042`) and photos by content (`ADR-0036`).
 
 The technology stack is selected and recorded in ADR-0001. The safety
 and development contracts this section previously described as pending

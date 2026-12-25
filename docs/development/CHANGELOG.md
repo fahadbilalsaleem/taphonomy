@@ -7,94 +7,92 @@ history.
 
 ## Unreleased
 
-### Changed
+Nothing yet.
 
-- The bound on the runs compared for deleted NTFS files is four times what it
-  was, 8,388,608 for one volume (`ntfs_recovery::MAX_CLAIM_RUNS`): past it no
-  file with clusters is recovered, and a well-used drive of some millions of
-  files could reach the old one.
-- An NTFS record whose header states another record's number, as a write to
-  the wrong place leaves it, is refused and counted as damaged
-  (`RecordError::Number`, `ADR-0033` Appendix B). It was read as the record
-  it lay in place of, and nothing said that the lost record's claims were
-  gone. The clusters the misplaced record itself names are still claimed.
-- The clusters that the damaged run list of a deleted NTFS file names before
-  its fault are claimed (`ntfs_runs::decode_runs_into`, `ADR-0037` Appendix
-  B). They were passed over with the whole list, and an older deleted file
-  that had lost them was recovered with the later file's bytes. Nor does a
-  refused attribute hide the claims of those after it any more.
-- A resident NTFS `$DATA` whose value starts inside its header or its name
-  is refused, and any other such attribute is read as holding nothing
-  (`ADR-0033` Appendix C). A non-resident `$DATA` whose flag was lost was
-  recovered as an empty file.
+## 0.5.0 - 2026-12-25
+
+NTFS volumes are read: live and deleted files are listed, and a deleted file
+is recovered where its clusters are still free and any other record that
+names one of them is known to be older, a compressed one or one in many
+pieces too. With `--carve`, 8-bit baseline and extended sequential JPEG
+photos that start at a sector and lie whole in one piece are found by their
+content, with no filesystem. An NTFS recovery is always `UNVERIFIED`: it can
+hold the bytes of a later file whose own record has been used again.
+`docs/development/KNOWN_ISSUES.md` lists the known limits.
 
 ### Added
 
 - An NTFS record with an `$ATTRIBUTE_LIST` is listed with the names, streams
   and sizes its extension records hold, live and deleted, and a folder whose
-  name lies there names what is below it (`ADR-0042`). A live one of which
-  nothing can be missing is no longer counted in `NTFS records not listed`;
-  the entries below that say such records are counted describe the stages
-  before this one. `ntfs_recovery::Recovery::new` returns the map of
-  extension records beside itself, and `decide` and `ntfs_list::list` take
-  it.
+  name lies there names what is below it (`ADR-0042`). It is counted in
+  `NTFS records not listed` unless it is live and nothing of it can be
+  missing. With no usable `$Bitmap` nothing an extension record holds is
+  listed with its record.
 
 - A deleted NTFS file that is compressed, or whose run list is spread over
-  several `$MFT` records, is recovered (`ADR-0040`). A compressed stream is
-  decompressed unit by unit; with `--recover` every unit is tried before a
-  file is opened, and one that does not decompress refuses the stream. The
-  extents of a spread stream are joined by their first clusters, and one
-  missing refuses it. A name whose first extent is in another record carries
-  `-x<record>`. `Error` gains `Undecodable`, and `Error::path` now returns an
-  `Option`.
+  several `$MFT` records, is recovered under the same conditions
+  (`ADR-0040`): compressed with LZNT1 in units of 16 clusters, on clusters
+  of at most 4096 bytes. A compressed stream is decompressed unit by unit;
+  with `--recover` every unit is tried before a file is opened, and one that
+  does not decompress refuses the stream. The extents of a spread stream are
+  joined by their first clusters, and one missing refuses it. The file
+  written for a stream whose first extent is in another record carries
+  `-x<record>` in its name. `Error` gains `Undecodable`, and `Error::path`
+  now returns an `Option`.
 
 - `--carve` finds JPEG photos by their content at every 512-byte sector
-  start of the image, with no filesystem, and writes each whole one under
-  its offset where `--output` is given (`ADR-0036`). Baseline and extended
-  sequential 8-bit JPEGs are checked through the scan data; a failed one is
-  reported `NOT WHOLE` with where, other kinds `NOT CHECKED`. A whole photo
-  is labelled `RECONSTRUCTED`. `--reference-digest` and `--output` now
-  accept `--carve` in place of `--recover`, and an image searched in full
-  exits 0 though no filesystem on it was analysed. A `jpeg` fuzz target is
-  replayed in CI, and `scripts/experiments/carve-score.py` judges what was
-  written against an image's published truth.
+  start of the image outside a photo already found, up to a bound on the
+  bytes read, with no filesystem, and writes each whole one under its offset
+  where `--output` is given (`ADR-0036`). Baseline and extended sequential
+  8-bit JPEGs are checked through the scan data; a failed one is reported
+  `NOT WHOLE` with where, other kinds `NOT CHECKED`. A whole photo is
+  labelled `RECONSTRUCTED`. `--reference-digest` and `--output` now accept
+  `--carve` in place of `--recover`, and an image searched in full exits 0
+  though no filesystem on it was analysed. A `jpeg` fuzz target is replayed
+  in CI, and `scripts/experiments/carve-score.py` judges what was written
+  against an image's published truth.
 
-- An NTFS volume whose `$MFT` is mapped by more than one record, as a full and
-  fragmented volume's can be, is opened instead of refused (`ADR-0041`). Each
-  further piece is followed through the part already mapped and believed on
-  its own evidence. Where the map breaks off, the report says why, the records
-  after it are counted as not listed, and no stream with clusters of its own
-  is recovered on that volume.
+- An NTFS volume whose `$MFT` is mapped by more than one record, as a full
+  and fragmented volume's can be, is opened (`ADR-0041`). Each further piece
+  is followed through the part already mapped and believed on its own
+  evidence. Where the map breaks off, the report says why, the records after
+  it are counted as not listed, and no stream with clusters of its own is
+  recovered on that volume.
 
 - Deleted NTFS files and named streams are recovered (`ADR-0037`). A value
   still inside its record is recovered; a larger one is recovered where
-  `$Bitmap` calls every cluster of it free and no other deleted record with
-  a claim on one of them changed later or cannot be ordered. Each is
-  `UNVERIFIED`; `--recover` reads it and `--output` writes it, under a name
-  made of numbers. One whose clusters hold only zeros, as a trimmed drive
-  returns them, is refused before a file is opened. Encrypted streams are
-  not assessed, nor, in a record with a `$REPARSE_POINT`, is an unnamed
-  stream that is not all stored. The gap `NTFS deleted not assessed` counts the streams not
-  assessed, and every listed volume has the gap `NTFS reused records`: a
-  record used again leaves no trace of its file.
+  `$Bitmap` calls every cluster of it free and no other record with a claim
+  on one of them changed later or at the same time, or cannot be ordered.
+  The clusters that a deleted file's damaged run list names before its fault
+  are claims too (Appendix B). At most 8,388,608 runs are compared for one
+  volume (`ntfs_recovery::MAX_CLAIM_RUNS`); past that no file with clusters
+  is recovered. Each is `UNVERIFIED`; `--recover` reads it and `--output`
+  writes it, under a name made of numbers. One whose clusters hold only
+  zeros, as a trimmed drive returns them, is refused with `--recover` before
+  a file is opened. Encrypted streams are not assessed, nor, in a record
+  with a `$REPARSE_POINT`, is an unnamed stream that is not all stored. The
+  gap `NTFS deleted not assessed` counts the streams not assessed, and every
+  listed volume has the gap `NTFS reused records`: a record used again
+  leaves no trace of its file in the `$MFT`.
   `scripts/experiments/ntfs-recover-check.py` judges every written file
   against a truth table or The Sleuth Kit's `icat`.
 
 - An NTFS volume's deleted files are listed from its `$MFT` records that are
   not in use, each line marked `deleted`, with names, size and named streams
   (`ADR-0035`). A deleted file's folders are named as they are now. A record
-  that is not in use is now parsed, so one that does not parse or holds an
-  `$ATTRIBUTE_LIST` is counted in `NTFS records not listed`.
+  that is not in use and does not parse is counted in `NTFS records not
+  listed`.
   `scripts/experiments/ntfs-list-check.py` compares the deleted records with
   The Sleuth Kit's `istat` and `ils`, and scores their paths against a truth
   table.
 
-- An NTFS volume's live files, directories and named data streams are
-  listed from its `$MFT` records, with paths built from parent references
-  (`ADR-0034`). The volume is counted as analysed; records refused, not
-  read, holding an `$ATTRIBUTE_LIST` or past a bound, and an unusable root,
-  are counted as `NTFS records not listed`. An image whose only volume is NTFS now reports
-  `coverage incomplete` and exits 0 where it reported `none` and exited 3.
+- An NTFS volume's live files, directories and named data streams are listed
+  from its `$MFT` records, with paths built from parent references
+  (`ADR-0034`). The volume is counted as analysed; records refused, not read
+  or past a bound, and an unusable root, are counted as `NTFS records not
+  listed`. An image whose only volume is NTFS, and whose boot sector and
+  `$MFT` pass their checks, now reports `coverage incomplete` and exits 0
+  where it reported `none` and exited 3.
   `scripts/experiments/ntfs-list-check.py` compares the listing with The
   Sleuth Kit's `fls`.
 
@@ -111,9 +109,21 @@ history.
   states the record count and size, the runs, and the data and valid bytes.
   Any record can be read by number, applying the fixups and checking the
   header; a record's attributes are walked and each non-resident run list
-  decoded. An `$MFT` that fails a check is counted as `NTFS MFTs refused`,
-  instead of as not analysed; one the evidence could not supply is counted as
-  a partition not read. A fuzz target, `ntfs_mft`, drives the reader.
+  decoded. A record whose header states another record's number, as a write
+  to the wrong place leaves it, is refused and counted as damaged
+  (`RecordError::Number`, Appendix B), and the clusters it names are still
+  claimed unless it is a copy of that record; one that states 0 is not
+  refused. Record 0, the pieces of `$MFT`, `$Bitmap` and the root folder,
+  known by their place or name, are still used as such when they state
+  another number, though they are counted as refused. A resident `$DATA`
+  whose value starts inside its header or its name is refused, and any other
+  such attribute is read as holding nothing (Appendix C). An end marker
+  written over the type of an attribute ends the listing of the record, but
+  the run lists behind it are still claims and the record is counted
+  (Appendix D). An `$MFT` that fails a check is counted as `NTFS MFTs
+  refused`, instead of as not analysed; one the evidence could not supply is
+  counted as a partition not read. A fuzz target, `ntfs_mft`, drives the
+  reader.
 
 - A generated NTFS fixture, `ntfs-mbr.img`, made by `mkntfs`: generating the
   fixtures now needs `ntfs-3g`. The tests read every record of its `$MFT`,
