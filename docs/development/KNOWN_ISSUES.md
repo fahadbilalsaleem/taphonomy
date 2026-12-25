@@ -617,19 +617,21 @@ whatever its records hold.
 * Where the log sequence number is 0, as ntfs-3g leaves it, the change
   time decides alone, and a clock set back between two files can give the
   older one the later one's clusters.
-* A freed record that cannot be read may hide a rival, and so may one read
-  only in part; the report counts such records (`NTFS claims`). On a volume
+* A freed record that cannot be read may hide a rival, and so may one read only
+  in part; the report counts such records (`NTFS claims`), not the files they
+  put in doubt, which for one record of a large file can be many. On a volume
   whose `$MFT` is damaged a recovered file can then hold a later file's bytes,
   also where the lost run list is still in the record: nothing is read of a
   record whose header is damaged, nor past an attribute whose length is. Of a
   run list that is refused, the runs before the fault are still claims, right
   or not, so a file whose own record is sound can be refused for them.
 * A record that states another record's number is refused as damaged
-  (`ADR-0033`, Appendix B); its clusters still count as taken. If it is a
-  folder's, other than the root's, what lies below it is listed as an orphan;
-  its deleted files are recovered all the same. One that
-  states 0 is not refused, so a copy of record 0 written over another record
-  is not seen, nor that the claims of the record under it are gone.
+  (`ADR-0033`, Appendix B); its clusters still count as taken, unless it is a
+  copy of the record whose number it states, which claims them itself. If it
+  is a folder's, other than the root's, what lies below it is listed as an
+  orphan; its deleted files are recovered all the same. One that states 0 is
+  not refused, so a copy of record 0 written over another record is not seen,
+  nor that the claims of the record under it are gone.
 * A stream whose clusters hold only zeros is refused with `--recover`, since
   a trimmed drive returns zeros for freed clusters. A file that was written
   with nothing but zeros is refused with them, and a file of which only some
@@ -648,8 +650,9 @@ whatever its records hold.
     after a hole.
 * A stream **not assessed** (`NOT ASSESSED` in the report):
   * it is encrypted;
-  * it is compressed by another method than LZNT1, in units other than 16
-    clusters, or on clusters over 4096 bytes;
+  * its record states a compression method other than LZNT1, the only one
+    NTFS uses, or it is compressed in units other than 16 clusters, or on
+    clusters over 4096 bytes;
   * its record has no `$ATTRIBUTE_LIST` and it does not start at its first
     cluster, so its first extent is elsewhere;
   * its record has an `$ATTRIBUTE_LIST` and no `$DATA` is left in any record;
@@ -724,14 +727,15 @@ whatever its records hold.
 * A deleted file's folders are named as they are now: a folder renamed or
   moved after the deletion gives the file the folder's present name.
 * A freed parent is accepted only at the sequence that one freeing leaves.
-* An extension record gets no lines of its own. A record with no name, in it
-  or in its extension records, lists only its named streams; if it was
-  deleted, its unnamed stream is still recovered, without a path.
+* An extension record that reads gets no lines of its own. A record with no
+  name, in it or in its extension records, lists only its named streams; if
+  it was deleted, its unnamed stream is still recovered, without a path.
 * The runs compared on one volume, those of its deleted files and those of
   live ones in clusters `$Bitmap` calls free, are bounded at 8,388,608, a
   bound of the project's own. Past it no deleted file with clusters of its own
   is recovered on that volume; each is reported as not assessed, with the
-  reason.
+  reason. A volume made with that many runs took about 550 MB of memory; more
+  is needed where each is a file of its own.
 * The bounds on records, parent records read and depth are the project's
   own; the first two end the listing and say so.
 * Compared with `fls` on NIST's NTFS images and on volumes written through

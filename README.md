@@ -194,10 +194,10 @@ Taphonomy is early, and deliberately narrow.
   `$MFT`, live (`ADR-0034`) and deleted (`ADR-0035`), and deleted ones are
   recovered (`ADR-0037`, `ADR-0040`). Among what is left out: encrypted
   streams, content held elsewhere behind a reparse point, as Windows' system
-  compression and deduplication hold it, and clusters that hold only zeros;
-  [KNOWN_ISSUES.md](docs/development/KNOWN_ISSUES.md) lists every case. A
-  record used again leaves no trace, so an NTFS volume's `coverage` is never
-  `complete`. An `$MFT` whose map lies in more than one record is followed
+  compression and deduplication hold it, and, with `--recover`, clusters that
+  hold only zeros; [KNOWN_ISSUES.md](docs/development/KNOWN_ISSUES.md) lists
+  every case. A record used again leaves no trace, so an NTFS volume's
+  `coverage` is never `complete`. An `$MFT` whose map lies in more than one record is followed
   (`ADR-0041`); where the map breaks off, the records after it are counted
   as not listed, and no stream with clusters of its own is recovered on that
   volume. TexFAT is identified and reported as unsupported.
@@ -226,8 +226,10 @@ Taphonomy is early, and deliberately narrow.
   exFAT recovery carries a caveat saying so.
 * An NTFS recovery cannot see a file written over the deleted one if that
   file's own record has since been used again; every NTFS recovery carries a
-  caveat saying so. Nor can it tell that a unit of a compressed file was
-  overwritten by another compressed unit of the same shape.
+  caveat saying so. Nor can it see one whose record is damaged beyond
+  reading; the report counts such records. Nor can it tell that a unit of a
+  compressed file was overwritten by another compressed unit of the same
+  shape.
 * An NTFS file whose attributes do not fit one record is listed with what its
   extension records hold (`ADR-0042`). Where something of it may be missing,
   and for every deleted one, it is also counted as not listed.
