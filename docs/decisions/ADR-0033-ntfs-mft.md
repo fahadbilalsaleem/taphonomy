@@ -192,3 +192,23 @@ record's attributes, so one bit in another attribute of `$MFT`'s or
 `$Bitmap`'s own record cost the whole volume. Only a `$DATA` is refused now;
 any other attribute whose value starts there is read as holding nothing. A
 change time in one is then unknown, which orders nothing.
+
+## Appendix D: an end marker before an attribute (2026-12-25)
+
+The walk ends at the first end marker, wherever it stands. One written over
+the type of an attribute hid that attribute and every one after it, and the
+record counted as read whole: an older deleted file whose clusters a hidden
+run list names was recovered with the later file's bytes, and nothing said
+so. Where the marker has a length after it that is an attribute's, and fits
+in the bytes in use, the run lists behind it are now claims (`ADR-0037`
+Appendix B) and the record counts as one whose claims were not all read. The
+listing and the recovery of the record's own streams still end there:
+refusing the record would leave everything below a folder without its path.
+Decided by the planning session under the decision-making the author
+delegated on 2026-11-13 and restated on 2026-12-25.
+
+**Measured** with a separate reader that is not in the repository: in every
+record of 14 of NIST's NTFS images and of 14 volumes made with ntfs-3g the
+marker stands in the last 8 bytes in use, where no attribute fits after it.
+A marker whose place alone is odd is still believed, since the bytes in use
+may be what is damaged.

@@ -358,7 +358,7 @@ impl MftRecord {
     /// Every run list the record still holds, for the clusters it may claim,
     /// never for a file's content: a refused attribute does not hide those
     /// after it, and its own list is taken from where its header says. `false`
-    /// with them if an attribute was refused.
+    /// with them if an attribute was refused or its type is the end marker's.
     pub(crate) fn run_lists(&self) -> (Vec<RunList<'_>>, bool) {
         let (mut lists, mut whole) = (Vec::new(), true);
         let mut walk = self.attributes();
@@ -372,6 +372,7 @@ impl MftRecord {
                 }
             };
             walk.at += a.len();
+            whole &= type_code != END_OF_ATTRIBUTES;
             match parse_attribute(a, type_code).map(|a| a.body) {
                 Ok(Body::NonResident(stream)) => lists.push(RunList {
                     place,
@@ -479,7 +480,9 @@ impl<'a> Iterator for Attributes<'a> {
 
 impl<'a> Attributes<'a> {
     /// The type and bytes of the attribute at `self.at`, its length checked;
-    /// `None` at the end marker.
+    /// `None` at the end marker. One with a length after it that fits is an
+    /// attribute whose type was overwritten: the marker ends the bytes in use.
+    /// Only the claims look behind it.
     fn raw(&self) -> Result<Option<(u32, &'a [u8])>, AttributeError> {
         let at = self.at;
         // The header checked `used <= record.len()` and `first + 4 <= used`.
@@ -487,11 +490,13 @@ impl<'a> Attributes<'a> {
             return Err(AttributeError::NoEndMarker);
         }
         let type_code = le_u32(self.record, at);
-        if type_code == END_OF_ATTRIBUTES {
-            return Ok(None);
-        }
+        let marker = type_code == END_OF_ATTRIBUTES;
         if at + ATTRIBUTE_HEADER > self.used {
-            return Err(AttributeError::Truncated { offset: at });
+            return if marker {
+                Ok(None)
+            } else {
+                Err(AttributeError::Truncated { offset: at })
+            };
         }
         let raw_length = le_u32(self.record, at + 4);
         let length = usize::try_from(raw_length).unwrap_or(usize::MAX);
@@ -499,17 +504,21 @@ impl<'a> Attributes<'a> {
             || length % 8 != 0
             || at.checked_add(length).is_none_or(|end| end > self.used)
         {
-            return Err(AttributeError::Length {
-                offset: at,
-                length: raw_length,
-            });
+            return if marker {
+                Ok(None)
+            } else {
+                Err(AttributeError::Length {
+                    offset: at,
+                    length: raw_length,
+                })
+            };
         }
         let record: &'a [u8] = self.record;
         Ok(Some((type_code, &record[at..at + length])))
     }
 
     fn step(&mut self) -> Result<Option<Attribute<'a>>, AttributeError> {
-        let Some((type_code, bytes)) = self.raw()? else {
+        let Some((type_code, bytes)) = self.raw()?.filter(|a| a.0 != END_OF_ATTRIBUTES) else {
             return Ok(None);
         };
         if type_code == 0 {
@@ -987,6 +996,23 @@ pub(crate) mod tests {
             r.attributes().last(),
             Some(Err(AttributeError::NoEndMarker))
         );
+    }
+
+    #[test]
+    fn an_end_marker_ends_the_attributes_and_hides_no_run_list() {
+        let mut lost = res();
+        lost[0..4].fill(0xFF);
+        let r = parse(record(1024, 1, &[res(), lost, nonres()])).unwrap();
+        assert!(r.attributes().all(|a| a.is_ok()));
+        assert_eq!(r.attributes().count(), 1);
+        let (lists, whole) = r.run_lists();
+        assert_eq!((lists.len(), whole), (1, false));
+        // Bytes in use that reach further, over no attribute, change nothing.
+        let mut r = record(1024, 1, &[nonres()]);
+        r[0x18..0x1C].copy_from_slice(&0x100u32.to_le_bytes());
+        let r = parse(r).unwrap();
+        let (lists, whole) = r.run_lists();
+        assert_eq!((lists.len(), whole), (1, true));
     }
 
     #[test]

@@ -1682,7 +1682,9 @@ pub(crate) mod tests {
         let cases = [
             // One before it: its value inside its header, its type later.
             vec![changed(20), edited(security.clone(), 0x14, 0x10), one(100)],
-            vec![changed(20), edited(security, 0, 0xD0), one(100)],
+            vec![changed(20), edited(security.clone(), 0, 0xD0), one(100)],
+            // Its type overwritten by the end marker's.
+            vec![changed(20), [&[0xFF; 4], &security[4..]].concat(), one(100)],
             // Its own: the flag, a name, the valid length past the data's.
             vec![changed(20), edited(one(100), 8, 0)],
             vec![changed(20), edited(one(100), 9, 200)],

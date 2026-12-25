@@ -717,7 +717,10 @@ whatever its records hold.
   content of a small file held in its record, is listed or recovered as it
   is, and one changed in a change time, or in a run list that still decodes,
   can give an older file the clusters of a later one, and nothing says so.
-  The name in the folder's index is not compared.
+  Nor does anything where both the type and the length of an attribute read
+  as the end of the record; where the type alone does, the claims behind it
+  are read and the record is counted, but what it held is not listed. The
+  name in the folder's index is not compared.
 * No time is printed, and no live file's content is read.
 * A deleted file's listing line shows what its records still hold; the
   `content` line says whether it is recovered. ntfs-3g empties an extension
