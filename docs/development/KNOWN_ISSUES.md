@@ -391,15 +391,13 @@ What remains uncovered:
 * GPT has no target of its own; `analyse_image` reaches it (`ADR-0025`) from
   one seed, `gpt-protective.img`, and by mutation. NTFS has one, `ntfs_mft`
   (`ADR-0033`), reaching the boot sector, `$MFT`, records, attributes, run
-  lists, the listing (`ADR-0034`, `ADR-0035`) and the recovery of deleted
-  streams (`ADR-0037`). CI's replay
-  (`.github/workflows/ci.yml`) runs it over one `mkntfs` volume
-  (`fixtures/partition/ntfs-mbr.img`), which holds only the system files,
-  and the committed regression inputs; no seed from NIST's images is
-  committed.
-  FAT12 and FAT16 are analysed now (`ADR-0028` stage 2) and no seed holds
-  a FAT12 or FAT16 volume, so `analyse_image` reaches their code only by
-  mutation.
+  lists, the listing (`ADR-0034`, `ADR-0035`), the recovery of deleted
+  streams (`ADR-0037`, `ADR-0040`) and an `$MFT` in further pieces
+  (`ADR-0041`). CI's replay (`.github/workflows/ci.yml`) runs it over one
+  `mkntfs` volume (`fixtures/partition/ntfs-mbr.img`), which holds only the
+  system files, and the committed regression inputs; no seed from NIST's
+  images is committed. `analyse_image` reaches FAT12 and FAT16
+  volumes (`ADR-0028`) through the seeds of their fixtures.
 * The `jpeg` target (`ADR-0036`) checks one input for a whole JPEG. Its
   seeds are two made photos of a few hundred bytes; no camera's photo is
   committed, and the sector search and second read of `src/carve.rs` are
@@ -613,7 +611,7 @@ whatever its records hold.
   small files, where a large file was written over deleted ones, deleted,
   and its record used again, 294 of 947 recovered files held a later file's
   bytes, and no `$MFT` record named their clusters any more; with clusters of
-  4096 bytes, 916 of 1265. The generator of these volumes is not in the
+  4096 bytes, 916 of 1268. The generator of these volumes is not in the
   repository. This is why the level is `UNVERIFIED`. `$LogFile` is not read.
 * Where the log sequence number is 0, as ntfs-3g leaves it, the change
   time decides alone, and a clock set back between two files can give the
@@ -713,8 +711,9 @@ closed: it reports the sector as ambiguous, analyses nothing, and
 reports `coverage none`. That case is not measured on any public image.
 
 An NTFS volume at sector 0 is read as one in a partition is, its deleted
-files listed and assessed (`ADR-0032` to `ADR-0035`, `ADR-0037`). A FAT12 or FAT16 volume there is
-read as one in a partition is, its deleted files assessed (`ADR-0028`).
+files listed and assessed (`ADR-0032` to `ADR-0035`, `ADR-0037`). A FAT12 or
+FAT16 volume there is read as one in a partition is, its deleted files
+assessed (`ADR-0028`).
 
 Where sector 0 lists no partition and carries a sign of a boot record
 that no filesystem identifies, the run fails closed in the same way

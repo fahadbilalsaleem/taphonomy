@@ -50,11 +50,11 @@ history.
   `scripts/experiments/ntfs-recover-check.py` judges every written file
   against a truth table or The Sleuth Kit's `icat`.
 
-- An NTFS volume's deleted files are listed from its `$MFT` records that
-  are not in use, each line marked `deleted`, with names, size and named
-  streams (`ADR-0035`). A deleted file's folders are named as they are now.
-  A record that is not in use is now parsed, so one that does not parse or
-  holds an `$ATTRIBUTE_LIST` is counted in `NTFS records not listed`.
+- An NTFS volume's deleted files are listed from its `$MFT` records that are
+  not in use, each line marked `deleted`, with names, size and named streams
+  (`ADR-0035`). A deleted file's folders are named as they are now. A record
+  that is not in use is now parsed, so one that does not parse or holds an
+  `$ATTRIBUTE_LIST` is counted in `NTFS records not listed`.
   `scripts/experiments/ntfs-list-check.py` compares the deleted records with
   The Sleuth Kit's `istat` and `ils`, and scores their paths against a truth
   table.
@@ -72,8 +72,8 @@ history.
   against the extent and reported: bytes per sector, sectors per cluster,
   cluster count, the first clusters of `$MFT` and `$MFTMirr`, the record
   sizes and the volume id (`ADR-0032`). A boot sector that fails a check is
-  reported as rejected and counted. The volume stays a gap: `coverage` is
-  never `complete` for it.
+  reported as rejected and counted. `coverage` is never `complete` for an
+  NTFS volume.
 
 - An NTFS volume's `$MFT` is read and checked (`ADR-0033`): record 0 must be
   `$MFT`'s own record, its fixups are applied and any torn sector refused,
@@ -81,11 +81,9 @@ history.
   states the record count and size, the runs, and the data and valid bytes.
   Any record can be read by number, applying the fixups and checking the
   header; a record's attributes are walked and each non-resident run list
-  decoded. Nothing is listed: no name, time or file content is read and
-  nothing is decompressed, so the volume still stays a gap. An `$MFT` that
-  fails a check is counted as `NTFS MFTs refused`, instead of as not
-  analysed; one the evidence could not supply is counted as a partition not
-  read. A fuzz target, `ntfs_mft`, drives the reader.
+  decoded. An `$MFT` that fails a check is counted as `NTFS MFTs refused`,
+  instead of as not analysed; one the evidence could not supply is counted as
+  a partition not read. A fuzz target, `ntfs_mft`, drives the reader.
 
 - A generated NTFS fixture, `ntfs-mbr.img`, made by `mkntfs`: generating the
   fixtures now needs `ntfs-3g`. The tests read every record of its `$MFT`,

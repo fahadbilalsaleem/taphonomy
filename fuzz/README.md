@@ -13,21 +13,20 @@ here is part of the release binary; this directory has its own
   volume.
 - `ntfs_mft`: drives the NTFS boot sector, `$MFT` open with its further
   pieces (`ADR-0041`), the listing (`ADR-0034`, `ADR-0035`) with the recovery
-  of its deleted streams (`ADR-0037`), and up to 128 records, their
-  attributes and the run list of each non-resident one, over each partition
-  and over the whole image as one volume. Its mutator also
-  rewrites the end-of-sector words of every `FILE` record
-  (`reseal_ntfs_records`), so a mutated record reaches the checks after its
-  fixups.
+  of its deleted streams (`ADR-0037`, `ADR-0040`), and up to 128 records,
+  their attributes and the run list of each non-resident one, over each
+  partition and over the whole image as one volume; the decompressor also
+  runs on the input as it is. Its mutator also rewrites the end-of-sector
+  words of every `FILE` record (`reseal_ntfs_records`), so a mutated record
+  reaches the checks after its fixups.
 - `jpeg`: checks the input as it is for a whole JPEG: the marker walk, the
   Huffman tables and the scan decoder.
 
 The input format and the checksum-resealing mutator are in
-`fuzz_targets/sparse.rs`. Not covered: GPT (the crate does not analyse it),
-NTFS beyond `$MFT`'s records, the sector search and second read of
-`src/carve.rs`, and the CLI's rendering in `src/main.rs`.
-FAT12 and FAT16 volumes are reached by `analyse_image` through its seeds
-(`ADR-0028`).
+`fuzz_targets/sparse.rs`. GPT has no target of its own; `analyse_image`
+reaches it from its seeds. Not covered: the sector search and second read of
+`src/carve.rs`, and the CLI's rendering in `src/main.rs`. FAT12 and FAT16
+volumes are reached by `analyse_image` through its seeds (`ADR-0028`).
 
 ## Seeds
 
