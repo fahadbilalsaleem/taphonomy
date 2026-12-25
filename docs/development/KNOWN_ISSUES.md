@@ -618,7 +618,11 @@ whatever its records hold.
   time decides alone, and a clock set back between two files can give the
   older one the later one's clusters.
 * A freed record or run list that cannot be read may hide a rival; the
-  report counts such records.
+  report counts such records (`NTFS claims`). On a volume whose `$MFT` is
+  damaged a recovered file can then hold a later file's bytes.
+* A record that states another record's number is refused as damaged
+  (`ADR-0033`, Appendix B). One that states 0 is not, so a copy of record 0
+  written over another record is not seen.
 * A stream whose clusters hold only zeros is refused with `--recover`, since
   a trimmed drive returns zeros for freed clusters. A file that was written
   with nothing but zeros is refused with them, and a file of which only some

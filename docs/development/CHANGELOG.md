@@ -13,6 +13,10 @@ history.
   was, 8,388,608 for one volume (`ntfs_recovery::MAX_CLAIM_RUNS`): past it no
   file with clusters is recovered, and a well-used drive of some millions of
   files could reach the old one.
+- An NTFS record whose header states another record's number, as a write to
+  the wrong place leaves it, is refused and counted as damaged
+  (`RecordError::Number`, `ADR-0033` Appendix B). It was read as the record
+  it lay in place of, and what the lost record had claimed was not missed.
 
 ### Added
 

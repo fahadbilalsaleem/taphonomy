@@ -1605,8 +1605,12 @@ pub(crate) mod tests {
     fn a_record_that_cannot_be_read_is_counted() {
         let mut torn = rec(FREED, &[one(100)]);
         torn[510] ^= 1;
-        let mut image = volume(&[(8, torn)], &[]);
-        assert_eq!(recovery(&mut image, limits()).0.unread(), 1);
+        let mut misplaced = rec(FREED, &[one(100)]);
+        misplaced[0x2C] = 9;
+        for damaged in [torn, misplaced] {
+            let mut image = volume(&[(8, damaged)], &[]);
+            assert_eq!(recovery(&mut image, limits()).0.unread(), 1);
+        }
     }
 
     #[test]

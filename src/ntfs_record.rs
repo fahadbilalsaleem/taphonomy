@@ -78,6 +78,11 @@ pub enum RecordError {
     FirstAttribute {
         offset: u16,
     },
+    /// The header states another record's number: a write that went to the
+    /// wrong place, or a read from one.
+    Number {
+        stated: u32,
+    },
 }
 
 impl fmt::Display for RecordError {
@@ -102,6 +107,7 @@ impl fmt::Display for RecordError {
                 record_bytes,
             } => write!(f, "record {what} is {value} of its {record_bytes} bytes"),
             Self::FirstAttribute { offset } => write!(f, "first attribute at offset {offset}"),
+            Self::Number { stated } => write!(f, "record states the number {stated}"),
         }
     }
 }
@@ -181,8 +187,8 @@ pub struct RecordHeader {
     pub bytes_in_use: u32,
     /// The base record's number and sequence, or `None` for a base record.
     pub base: Option<(u64, u16)>,
-    /// The record's own number as the header states it. Not enforced: real
-    /// unused system records hold 0. `None` where the header has no field.
+    /// The record's own number as the header states it, or 0, as real unused
+    /// system records hold. `None` where the header has no field.
     pub stated_number: Option<u32>,
     pub next_attribute_id: u16,
     pub first_attribute: u16,
@@ -280,6 +286,14 @@ impl MftRecord {
             return Err(header_size("bytes in use", bytes_in_use));
         }
 
+        let stated_number = (usa >= NUMBER_FIELD_END).then(|| le_u32(&bytes, 0x2C));
+        if let Some(stated) = stated_number
+            && stated != 0
+            && u64::from(stated) != number
+        {
+            return Err(RecordError::Number { stated });
+        }
+
         let base = le_u64(&bytes, 0x20);
         let header = RecordHeader {
             lsn: le_u64(&bytes, 8),
@@ -288,7 +302,7 @@ impl MftRecord {
             flags: le_u16(&bytes, 0x16),
             bytes_in_use,
             base: (base != 0).then_some((base & 0xFFFF_FFFF_FFFF, (base >> 48) as u16)),
-            stated_number: (usa >= NUMBER_FIELD_END).then(|| le_u32(&bytes, 0x2C)),
+            stated_number,
             next_attribute_id: le_u16(&bytes, 0x28),
             first_attribute,
         };
@@ -672,6 +686,24 @@ pub(crate) mod tests {
         assert_eq!(r.header.first_attribute, 0x38);
         assert_eq!(r.header.stated_number, Some(0));
         assert_eq!(r.attributes().count(), 0);
+    }
+
+    #[test]
+    fn a_record_that_states_another_records_number_is_refused() {
+        let stating = |n: u32| edited(|r| r[0x2C..0x30].copy_from_slice(&n.to_le_bytes()));
+        for own in [0, 7] {
+            assert_eq!(stating(own).unwrap().header.stated_number, Some(own));
+        }
+        for stated in [6, 8, 7 << 16, u32::MAX] {
+            assert_eq!(stating(stated), Err(RecordError::Number { stated }));
+        }
+        // A header without the field: the array lies there.
+        let old = edited(|r| {
+            r[4..6].copy_from_slice(&0x2Au16.to_le_bytes());
+            r[0x2A..0x2C].copy_from_slice(&PLACEHOLDER);
+            r[0x2C..0x30].copy_from_slice(&[1, 2, 3, 4]);
+        });
+        assert_eq!(old.unwrap().header.stated_number, None);
     }
 
     #[test]
