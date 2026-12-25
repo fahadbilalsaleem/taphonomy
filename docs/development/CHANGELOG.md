@@ -18,11 +18,11 @@ history.
   (`RecordError::Number`, `ADR-0033` Appendix B). It was read as the record
   it lay in place of, and nothing said that the lost record's claims were
   gone. The clusters the misplaced record itself names are still claimed.
-- The clusters that a damaged NTFS run list names before its fault are
-  claimed (`ntfs_runs::decode_runs_into`, `ADR-0037` Appendix B). They were
-  passed over with the whole list, and an older deleted file that had lost
-  them was recovered with the later file's bytes. Nor does a refused
-  attribute hide the claims of those after it any more.
+- The clusters that the damaged run list of a deleted NTFS file names before
+  its fault are claimed (`ntfs_runs::decode_runs_into`, `ADR-0037` Appendix
+  B). They were passed over with the whole list, and an older deleted file
+  that had lost them was recovered with the later file's bytes. Nor does a
+  refused attribute hide the claims of those after it any more.
 - A resident NTFS `$DATA` whose value starts inside its header or its name
   is refused, and any other such attribute is read as holding nothing
   (`ADR-0033` Appendix C). A non-resident `$DATA` whose flag was lost was

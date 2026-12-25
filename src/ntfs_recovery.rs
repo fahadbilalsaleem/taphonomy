@@ -804,7 +804,7 @@ impl Recovery {
         let (lists, mut whole) = record.run_lists();
         for list in lists {
             let mut runs = Vec::new();
-            whole &= decode_runs_into(
+            let decoded = decode_runs_into(
                 &mut runs,
                 list.bytes,
                 list.start_vcn,
@@ -813,6 +813,12 @@ impl Recovery {
                 MAX_MFT_RUNS,
             )
             .is_ok();
+            whole &= decoded;
+            // A live file's clusters are in `$Bitmap`: what a damaged list of
+            // its names among the free ones is more likely the damage.
+            if !decoded && header.in_use() {
+                continue;
+            }
             let owner = claims.owners.len() as u32;
             let before = claims.runs.len();
             let mut add = |first: u64, length: u64| {
@@ -1636,6 +1642,24 @@ pub(crate) mod tests {
                 Verdict::Refused(Refusal::RunList(_))
             ));
             assert_eq!(recovery(&mut image, limits()).0.unread(), 1);
+        }
+    }
+
+    #[test]
+    fn a_damaged_run_list_of_a_live_file_claims_nothing() {
+        let sound = extents("", &[(1, Some(100)), (1, Some(200))], 1024, 1024);
+        let mut damaged = sound.clone();
+        damaged[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
+        for (list, recovered) in [(sound, false), (damaged, true)] {
+            let records = [
+                (8, rec(FREED, &[changed(10), one(100)])),
+                (9, rec(FLAG_IN_USE, &[changed(20), list])),
+            ];
+            let mut image = volume(&records, &[]);
+            let verdict = verdict(&mut image, 8);
+            assert_eq!(matches!(verdict, Verdict::Recover { .. }), recovered);
+            let unread = recovery(&mut image, limits()).0.unread();
+            assert_eq!(unread, u64::from(recovered));
         }
     }
 

@@ -623,8 +623,9 @@ whatever its records hold.
   whose `$MFT` is damaged a recovered file can then hold a later file's bytes,
   also where the lost run list is still in the record: nothing is read of a
   record whose header is damaged, nor past an attribute whose length is. Of a
-  run list that is refused, the runs before the fault are still claims, right
-  or not, so a file whose own record is sound can be refused for them.
+  deleted file's run list that is refused, the runs before the fault are still
+  claims, right or not, so a file whose own record is sound can be refused for
+  them; a live file's claims nothing.
 * A record that states another record's number is refused as damaged
   (`ADR-0033`, Appendix B); its clusters still count as taken, unless it is a
   copy of the record whose number it states, which claims them itself. If it
@@ -714,8 +715,9 @@ whatever its records hold.
   with the reason.
 * NTFS keeps no checksum of a record: a bit changed in a name, or in the
   content of a small file held in its record, is listed or recovered as it
-  is, and one changed in a change time can give an older file the clusters of
-  a later one. The name in the folder's index is not compared.
+  is, and one changed in a change time, or in a run list that still decodes,
+  can give an older file the clusters of a later one, and nothing says so.
+  The name in the folder's index is not compared.
 * No time is printed, and no live file's content is read.
 * A deleted file's listing line shows what its records still hold; the
   `content` line says whether it is recovered. ntfs-3g empties an extension

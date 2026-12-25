@@ -215,6 +215,12 @@ more files are refused: those that lost clusters to it, and some that did
 not, because a length or a start read from a damaged list can be wrong. A
 refused file is named in the report; a wrong one is not known to be wrong.
 
+**Corrected the same day.** This holds for the list of a file that is
+deleted. One of a live file that does not decode claims nothing, as before:
+its clusters are in `$Bitmap`, and what the list names among the free ones is
+more likely the damage. On that volume one bit in the list of `$LogFile` had
+948 of 3477 files refused. Its record is still counted.
+
 **What this does not reach:** a record that is lost whole. On another copy
 of that volume 93 files hold the bytes of a later file whose record was
 overwritten. The report says that not every claim was read.
